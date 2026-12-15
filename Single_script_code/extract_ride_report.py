@@ -239,7 +239,7 @@ def laad_config():
         "max_erpm": float(vesc.get("max_erpm", 3700)),
         "cellen": int(accu.get("cells", 14)),
         "capaciteit_ah": float(accu.get("capacity_ah", 5.0)),
-        "weerstand_config": float(accu.get("internal_resistance_ohm", 0.2)),
+        "weerstand_config": float(accu.get("internal_resistance_ohm", 0.1)),
     }
     tangens = math.tan(math.radians(c["max_angle"]))
     if tangens > 1e-6:

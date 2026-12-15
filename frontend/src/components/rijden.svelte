@@ -1,19 +1,16 @@
 <script>
-    // Handmatig rijden met één duim: een stuurknuppel. Omhoog = vooruit, omlaag = achteruit,
-    // opzij = sturen. Loslaten = stoppen. Zolang je de knuppel vasthoudt gaat er tien keer per
-    // seconde een commando naar de robot; valt dat weg (wifi, scherm uit, ander tabblad), dan
-    // remt hij zelf af (dodemansknop, manual_timeout_s in de config).
+    // Handmatig rijden met twee schuiven: bovenaan de snelheid (links van het midden = achteruit,
+    // rechts = vooruit), daaronder het stuur (links / rechts). Een schuif blijft staan waar je hem
+    // loslaat. Zolang de snelheid niet 0 is gaat er tien keer per seconde een commando naar de
+    // robot; valt dat weg (wifi, scherm uit, ander tabblad), dan remt hij zelf af (dodemansknop,
+    // manual_timeout_s in de config).
     import { onMount, onDestroy } from 'svelte';
     import { motors, status, postJson, fmt, grensOmlaag, bron, tril, schermAan } from '../lib/telemetry.js';
 
-    const DODE_ZONE = 0.14;       // deel van de uitslag waarin de snelheid 0 blijft
-    const STUUR_DODE_ZONE = 0.06;
     const ZEND_MS = 100;
 
-    let vlak;                     // het raakvlak
-    let x = 0, y = 0;             // uitslag van de knuppel, -1 .. 1 (y omhoog = vooruit)
-    let vast = false;             // duim op de knuppel
-    let toetsen = new Set();      // pijltjes / WASD op een toetsenbord
+    let snelheid = 0;             // km/h, negatief = achteruit
+    let stuur = 0;                // -100 (links) .. 100 (rechts), procent van de maximale middenhoek
     let blokkade = null;          // waarom de robot het laatste commando weigerde
     let verbonden = true;
 
@@ -24,151 +21,98 @@
     $: minKmh = grenzen?.min_kmh ?? 1.4;
     $: timeoutS = $motors.data?.drive?.manual_timeout_s ?? 1.5;
 
-    // Hoe hard de knuppel op volle uitslag gaat. Laag beginnen: fijn manoeuvreren op het erf.
-    let top = 3.0;
-    try { top = parseFloat(localStorage.getItem('rijden-top')) || 3.0; } catch (e) { /* geen opslag */ }
-    $: keuzes = [...new Set([Math.ceil(minKmh * 2) / 2, 2, 3, 4, maxVooruit].filter((k) => k >= minKmh && k <= maxVooruit))]
-        .sort((a, b) => a - b);
-    $: if (top > maxVooruit) top = maxVooruit;
-    function kiesTop(k) {
-        top = k;
-        try { localStorage.setItem('rijden-top', String(k)); } catch (e) { /* geen opslag */ }
-    }
-
-    // Uitslag -> rijopdracht. Net voorbij de dode zone rijdt hij meteen op het minimum van
-    // de VESC (langzamer bestaat niet); daarboven loopt het gelijkmatig op tot 'top'.
-    // Sturen is rond het midden fijner dan aan de rand.
-    function opdracht(px, py) {
-        let kmh = 0;
-        const uit = Math.abs(py);
-        if (uit > DODE_ZONE) {
-            const deel = (uit - DODE_ZONE) / (1 - DODE_ZONE);
-            const grens = py > 0 ? top : Math.min(top, maxAchteruit);
-            kmh = Math.sign(py) * (minKmh + Math.max(0, grens - minKmh) * deel);
-        }
-        let stuur = 0;
-        const zij = Math.abs(px);
-        if (zij > STUUR_DODE_ZONE) {
-            stuur = Math.sign(px) * Math.pow((zij - STUUR_DODE_ZONE) / (1 - STUUR_DODE_ZONE), 1.5) * 100;
-        }
-        return { kmh: Math.round(kmh * 10) / 10, stuur: Math.round(stuur) };
-    }
-    $: doel = opdracht(x, y);
-
-    // --- De knuppel ---
-    function zet(e) {
-        const r = vlak.getBoundingClientRect();
-        const straal = r.width / 2 - 34;                       // de knop zelf is 68 px
-        let dx = (e.clientX - (r.left + r.width / 2)) / straal;
-        let dy = -(e.clientY - (r.top + r.height / 2)) / straal;
-        const lengte = Math.hypot(dx, dy);
-        if (lengte > 1) { dx /= lengte; dy /= lengte; }
-        const wasStil = Math.abs(y) <= DODE_ZONE;
-        x = dx; y = dy;
-        if (wasStil && Math.abs(y) > DODE_ZONE) tril(12);      // voelbaar: nu gaat hij rijden
-    }
-
-    function pak(e) {
-        if (e.button !== undefined && e.button !== 0) return;
-        vlak.setPointerCapture(e.pointerId);
-        vast = true;
-        zet(e);
-        zend();
-    }
-
-    function beweeg(e) {
-        if (vast) zet(e);
-    }
-
-    function los() {
-        if (!vast) return;
-        vast = false;
-        x = 0; y = 0;
-        zendNul();
-    }
-
-    // --- Toetsenbord (desktop): pijltjes of WASD, spatie = stop ---
-    function toets(e, neer) {
-        if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
-        const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-        const naam = { ArrowUp: 'op', w: 'op', ArrowDown: 'neer', s: 'neer', ArrowLeft: 'links', a: 'links',
-                       ArrowRight: 'rechts', d: 'rechts' }[k];
-        if (!naam) return;
-        e.preventDefault();
-        if (neer) toetsen.add(naam); else toetsen.delete(naam);
-        if (vast) return;
-        x = (toetsen.has('rechts') ? 1 : 0) - (toetsen.has('links') ? 1 : 0);
-        y = (toetsen.has('op') ? 1 : 0) - (toetsen.has('neer') ? 1 : 0);
-        if (toetsen.size) zend(); else zendNul();
-    }
-    const toetsNeer = (e) => toets(e, true);
-    const toetsOp = (e) => toets(e, false);
-    function focusWeg() {
-        // Venster verliest de focus met een toets ingedrukt: 'keyup' komt dan nooit meer.
-        if (toetsen.size && !vast) { toetsen = new Set(); x = 0; y = 0; zendNul(); }
-    }
+    // Onder het minimum van de VESC draait een wiel niet; de backend rijdt dan op het minimum.
+    // Laat zien wat hij werkelijk gaat doen.
+    $: effectief = snelheid === 0 ? 0 : Math.sign(snelheid) * Math.max(Math.abs(snelheid), minKmh);
 
     // --- Verzenden: één verzoek tegelijk, altijd met de nieuwste stand ---
     let onderweg = false;
-    let timer = null;
+    let nogEens = false;
+    let hartslag = null;
+    let laatstGelukt = performance.now();
 
     async function zend() {
-        clearTimeout(timer);
-        if (onderweg) return;                  // het lopende verzoek plant de volgende
-        const rijdt = vast || toetsen.size > 0;
-        if (!rijdt) return;
+        if (onderweg) { nogEens = true; return; }
         onderweg = true;
-        const begin = performance.now();
-        try {
-            const d = opdracht(x, y);
-            const antwoord = await postJson('/api/nav/manual_drive',
-                { speed_kmh: d.kmh, steering_percentage: d.stuur, bron });
-            verbonden = true;
-            const was = blokkade;
-            blokkade = antwoord.status === 'blocked' ? antwoord.msg : null;
-            if (blokkade && !was) tril([60, 40, 60]);
-        } catch (e) {
-            verbonden = false;
-        }
+        do {
+            nogEens = false;
+            const v = snelheid;
+            try {
+                const antwoord = await postJson('/api/nav/manual_drive',
+                    { speed_kmh: v, steering_percentage: stuur, bron });
+                verbonden = true;
+                laatstGelukt = performance.now();
+                const was = blokkade;
+                blokkade = antwoord.status === 'blocked' ? antwoord.msg : null;
+                if (blokkade) {
+                    // De aandrijving weigert. Schuif terug naar 0 en zeg dat ook tegen de robot,
+                    // zodat hij na het vrijgeven niet vanzelf weer wegrijdt op de oude stand.
+                    if (!was) tril([60, 40, 60]);
+                    if (v !== 0 && snelheid === v) { snelheid = 0; nogEens = true; }
+                }
+            } catch (e) {
+                verbonden = false;
+            }
+        } while (nogEens);
         onderweg = false;
-        timer = setTimeout(zend, Math.max(0, ZEND_MS - (performance.now() - begin)));
     }
 
-    // Loslaten: snelheid 0 en stuur recht, en dat net zo lang herhalen tot de robot het
-    // bevestigd heeft. Lukt dat niet, dan stopt hij na timeoutS vanzelf.
-    async function zendNul(poging = 0) {
-        clearTimeout(timer);
-        if (vast || toetsen.size) return;
-        if (onderweg) { timer = setTimeout(() => zendNul(poging), 40); return; }
-        onderweg = true;
-        let gelukt = false;
-        try {
-            await postJson('/api/nav/manual_drive', { speed_kmh: 0, steering_percentage: 0, bron });
-            gelukt = true;
-            verbonden = true;
-        } catch (e) {
+    // Dodemansknop: zolang er gereden wordt herhalen we het commando.
+    function tik() {
+        // Bij stilstand gaat er niets heen: de klok loopt dan gewoon mee.
+        if (snelheid === 0) { laatstGelukt = performance.now(); return; }
+        // Zo lang geen antwoord dat de dodemansknop de robot al heeft stilgezet: schuif op 0,
+        // anders rijdt hij weer weg zodra de wifi terugkomt. (Een hangend verzoek kan lang
+        // duren, daarom hier in de tik en niet pas als het verzoek mislukt.)
+        if (performance.now() - laatstGelukt > timeoutS * 1000) {
+            snelheid = 0;
             verbonden = false;
+            tril([60, 40, 60]);
+            zend();
+            return;
         }
-        onderweg = false;
-        if (!gelukt && poging < 6) timer = setTimeout(() => zendNul(poging + 1), 150);
+        zend();
+    }
+
+    function snelheidGewijzigd() {
+        snelheid = Math.round(snelheid * 10) / 10;
+        zend();
+    }
+
+    // Voelbaar: nu gaat hij rijden, of nu staat hij.
+    let rijdtVorig = false;
+    $: if ((snelheid !== 0) !== rijdtVorig) { rijdtVorig = snelheid !== 0; tril(12); }
+
+    function stop() {
+        snelheid = 0;
+        zend();
+    }
+
+    function stuurRecht() {
+        stuur = 0;
+        zend();
+    }
+
+    // Toetsenbord (desktop): spatie of Escape = stoppen. Pijltjes werken op de schuif die
+    // de focus heeft.
+    function toets(e) {
+        if (['SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
+        if (e.key === ' ' || e.key === 'Escape') { e.preventDefault(); stop(); }
     }
 
     onMount(() => {
         schermAan(true);
-        window.addEventListener('keydown', toetsNeer);
-        window.addEventListener('keyup', toetsOp);
-        window.addEventListener('blur', focusWeg);
+        window.addEventListener('keydown', toets);
+        hartslag = setInterval(tik, ZEND_MS);
     });
 
     onDestroy(() => {
         schermAan(false);
-        window.removeEventListener('keydown', toetsNeer);
-        window.removeEventListener('keyup', toetsOp);
-        window.removeEventListener('blur', focusWeg);
-        clearTimeout(timer);
+        window.removeEventListener('keydown', toets);
+        clearInterval(hartslag);
         // Weg van dit scherm is niet meer aan het stuur.
-        if (vast || toetsen.size) {
-            vast = false; toetsen = new Set();
+        if (snelheid !== 0) {
+            snelheid = 0;
             postJson('/api/nav/manual_drive', { speed_kmh: 0, steering_percentage: 0, bron }).catch(() => {});
         }
     });
@@ -176,6 +120,10 @@
     $: wielen = $motors.data?.wheels;
     $: rijopdracht = $motors.data?.drive;
     $: missieLoopt = $status.data && ($status.data.ab_active || $status.data.missie_actief || $status.data.navigator_active);
+    // Het gekleurde deel van de schuif loopt vanaf het midden (0) naar de knop.
+    $: nulPct = maxAchteruit + maxVooruit > 0 ? (maxAchteruit / (maxAchteruit + maxVooruit)) * 100 : 50;
+    $: knopPct = maxAchteruit + maxVooruit > 0 ? ((snelheid + maxAchteruit) / (maxAchteruit + maxVooruit)) * 100 : 50;
+    $: stuurPct = (stuur + 100) / 2;
 </script>
 
 <div class="pagina rijden">
@@ -190,52 +138,56 @@
     {:else if blokkade}
         <div class="melding rood"><b>Rijden geweigerd:</b> {blokkade}</div>
     {:else if missieLoopt}
-        <div class="melding oranje">Er rijdt een missie. Pak je de knuppel, dan stopt die en neem jij over.</div>
+        <div class="melding oranje">Er rijdt een missie. Verschuif je een schuif, dan stopt die en neem jij over.</div>
     {/if}
 
-    <div class="bediening">
-        <div class="vlak" class:vast bind:this={vlak}
-             on:pointerdown|preventDefault={pak} on:pointermove={beweeg}
-             on:pointerup={los} on:pointercancel={los} on:lostpointercapture={los}
-             role="application" aria-label="Stuurknuppel: sleep omhoog voor vooruit, omlaag voor achteruit, opzij om te sturen">
-            <span class="as vooruit">vooruit</span>
-            <span class="as achteruit">achteruit</span>
-            <span class="as links">links</span>
-            <span class="as rechts">rechts</span>
-            <div class="ring"></div>
-            <div class="kruis h"></div>
-            <div class="kruis v"></div>
-            <div class="knop" class:rijdt={doel.kmh !== 0}
-                 style="transform: translate(calc(-50% + {x * 50}cqw - {x * 34}px), calc(-50% - {y * 50}cqw + {y * 34}px))">
+    <div class="paneel schuif" class:rijdt={snelheid !== 0}>
+        <div class="kop">
+            <h3>Snelheid</h3>
+            <div class="waarde">
+                <span class="groot-getal">{fmt(Math.abs(snelheid), 1)}<small> km/h</small></span>
+                <span class="richting">{snelheid > 0 ? 'vooruit' : snelheid < 0 ? 'achteruit' : 'stil'}</span>
             </div>
         </div>
-
-        <div class="zijkant">
-            <div class="doel paneel">
-                <div class="groot-getal">{fmt(Math.abs(doel.kmh), 1)}<small> km/h</small></div>
-                <div class="richting" class:rijdt={doel.kmh !== 0}>
-                    {doel.kmh > 0 ? 'vooruit' : doel.kmh < 0 ? 'achteruit' : 'stil'}
-                    · {doel.stuur === 0 ? 'rechtuit' : `${Math.abs(doel.stuur)}% ${doel.stuur > 0 ? 'rechts' : 'links'}`}
-                </div>
-            </div>
-
-            <div class="paneel">
-                <h3>Snelheid op volle uitslag</h3>
-                <div class="keuzes">
-                    {#each keuzes as k}
-                        <button class:primair={top === k} on:click={() => kiesTop(k)}>{fmt(k, 1)}</button>
-                    {/each}
-                </div>
-                <p class="klein">km/h vooruit; achteruit hoogstens {fmt(maxAchteruit, 1)}. Langzamer dan
-                    {fmt(minKmh, 1)} km/h kunnen de wielen niet draaien.</p>
-            </div>
-
-            <p class="klein uitleg">
-                Loslaten = stoppen. Ook als de verbinding wegvalt of het scherm uitgaat remt hij
-                binnen {timeoutS} s af. Op een toetsenbord: pijltjes of WASD.
-            </p>
+        {#if effectief !== snelheid}
+            <p class="klein let-op">Rijdt {fmt(Math.abs(effectief), 1)} km/h: langzamer kunnen de wielen niet draaien.</p>
+        {/if}
+        <input type="range" min={-maxAchteruit} max={maxVooruit} step="0.1"
+               bind:value={snelheid} on:input={snelheidGewijzigd}
+               style="--van: {Math.min(nulPct, knopPct)}%; --tot: {Math.max(nulPct, knopPct)}%; --nul: {nulPct}%"
+               aria-label="Snelheid in km/h, links van het midden achteruit, rechts vooruit">
+        <div class="schaal">
+            <span>achteruit {fmt(maxAchteruit, 1)}</span>
+            <span class="nul" style="left: calc({nulPct}% + {(50 - nulPct) * 0.4}px)">0</span>
+            <span>vooruit {fmt(maxVooruit, 1)}</span>
         </div>
+        <button class="stop" on:click={stop}>Stop</button>
     </div>
+
+    <div class="paneel schuif">
+        <div class="kop">
+            <h3>Stuur</h3>
+            <div class="waarde">
+                <span class="groot-getal">{Math.abs(stuur)}<small> %</small></span>
+                <span class="richting">{stuur > 0 ? 'rechts' : stuur < 0 ? 'links' : 'rechtuit'}</span>
+            </div>
+        </div>
+        <input type="range" min="-100" max="100" step="1"
+               bind:value={stuur} on:input={zend}
+               style="--van: {Math.min(50, stuurPct)}%; --tot: {Math.max(50, stuurPct)}%; --nul: 50%"
+               aria-label="Stuur in procent, links of rechts">
+        <div class="schaal">
+            <span>links</span>
+            <span>recht</span>
+            <span>rechts</span>
+        </div>
+        <button on:click={stuurRecht}>Stuur recht</button>
+    </div>
+
+    <p class="klein uitleg">
+        De schuiven blijven staan waar je ze loslaat. Ook als de verbinding wegvalt of het scherm
+        uitgaat remt hij binnen {timeoutS} s af. Op een toetsenbord: spatie of Esc = stop.
+    </p>
 </div>
 
 <style>
@@ -245,62 +197,43 @@
     .live b { font-size: 21px; white-space: nowrap; }
     .live small { font-size: 12px; color: var(--inkt2); }
 
-    .bediening { display: grid; gap: 12px; grid-template-columns: 1fr; justify-items: center; }
-    .zijkant { display: flex; flex-direction: column; gap: 12px; width: 100%; }
+    .schuif .kop { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
+    .schuif .kop h3 { margin: 0; }
+    .waarde { display: flex; align-items: baseline; gap: 10px; }
+    .waarde .groot-getal { font-size: 38px; }
+    .richting { font-size: 15px; color: var(--inkt2); font-weight: 600; min-width: 5.5em; text-align: right; }
+    .schuif.rijdt .richting { color: var(--accent); }
+    .let-op { margin: 0 0 4px; }
 
-    /* Het raakvlak: zo groot als past, vierkant, en niets erin scrollt of selecteert. */
-    .vlak {
-        position: relative;
-        container-type: inline-size;
-        width: min(100%, 56vh, 420px);
-        width: min(100%, 56dvh, 420px);
-        aspect-ratio: 1;
-        border-radius: 50%;
-        background: radial-gradient(circle at 50% 50%, var(--vlak) 0%, var(--vlak2) 70%);
-        border: 2px solid var(--lijn);
-        box-shadow: var(--schaduw), inset 0 0 0 10px var(--vlak);
-        touch-action: none;
-        user-select: none; -webkit-user-select: none;
-        cursor: grab;
+    /* Groter dan de standaardschuif: dit is het stuur. Het stuk tussen 0 en de knop kleurt mee,
+       met een streepje op de nul. */
+    .schuif input[type='range'] { height: 56px; }
+    .schuif input[type='range']::-webkit-slider-runnable-track {
+        height: 12px; border-radius: 6px;
+        background:
+            linear-gradient(var(--inkt2), var(--inkt2)) var(--nul) 50% / 2px 100% no-repeat,
+            linear-gradient(to right, var(--lijn) var(--van), var(--accent) var(--van), var(--accent) var(--tot), var(--lijn) var(--tot));
     }
-    .vlak.vast { cursor: grabbing; border-color: var(--accent); }
-    .ring { position: absolute; inset: 43%; border-radius: 50%; border: 2px dashed var(--lijn); }
-    .kruis { position: absolute; background: var(--lijn); }
-    .kruis.h { left: 12%; right: 12%; top: 50%; height: 1px; }
-    .kruis.v { top: 12%; bottom: 12%; left: 50%; width: 1px; }
-    .as { position: absolute; font-size: 12px; font-weight: 650; letter-spacing: 0.08em; text-transform: uppercase; color: var(--inkt2); pointer-events: none; }
-    .as.vooruit { top: 16px; left: 50%; transform: translateX(-50%); }
-    .as.achteruit { bottom: 16px; left: 50%; transform: translateX(-50%); }
-    .as.links { left: 14px; top: 50%; transform: translateY(-50%); }
-    .as.rechts { right: 14px; top: 50%; transform: translateY(-50%); }
-    .knop {
-        position: absolute; left: 50%; top: 50%;
-        width: 68px; height: 68px; border-radius: 50%;
-        background: var(--inkt2);
-        border: 4px solid var(--vlak);
-        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
-        pointer-events: none;
+    .schuif input[type='range']::-moz-range-track {
+        height: 12px; border-radius: 6px;
+        background:
+            linear-gradient(var(--inkt2), var(--inkt2)) var(--nul) 50% / 2px 100% no-repeat,
+            linear-gradient(to right, var(--lijn) var(--van), var(--accent) var(--van), var(--accent) var(--tot), var(--lijn) var(--tot));
     }
-    .vlak:not(.vast) .knop { transition: transform 0.12s ease-out; }
-    .knop.rijdt { background: var(--accent); }
+    .schuif input[type='range']::-webkit-slider-thumb { width: 40px; height: 40px; margin-top: -14px; }
+    .schuif input[type='range']::-moz-range-thumb { width: 34px; height: 34px; }
 
-    .doel { text-align: center; padding: 10px 14px; }
-    .richting { font-size: 15px; color: var(--inkt2); font-weight: 600; }
-    .richting.rijdt { color: var(--accent); }
-    .keuzes { display: flex; gap: 6px; margin-bottom: 8px; }
-    .keuzes button { flex: 1; padding: 8px 4px; font-variant-numeric: tabular-nums; }
+    .schuif { user-select: none; -webkit-user-select: none; }
+    .schaal { position: relative; display: flex; justify-content: space-between; font-size: 12.5px; color: var(--inkt2); margin: -4px 0 10px; }
+    .schaal .nul { position: absolute; top: 0; transform: translateX(-50%); }
+    .schuif button { width: 100%; padding: 12px; font-weight: 650; }
+    .schuif button.stop { background: var(--rood, #c62828); border-color: var(--rood, #c62828); color: #fff; }
     .uitleg { text-align: center; }
 
-    /* Liggend of breed: knuppel rechts (rechterduim), getallen links. */
-    @media (min-width: 720px), (orientation: landscape) {
-        .bediening { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
-        .zijkant { order: -1; }
-        .vlak { width: min(46vw, 62vh, 420px); width: min(46vw, 62dvh, 420px); }
-    }
     @media (orientation: landscape) and (max-height: 540px) {
         .rijden { padding-top: 8px; gap: 8px; }
         .live { display: none; }
         .uitleg { display: none; }
-        .vlak { width: min(46vw, 74vh); width: min(46vw, 74dvh); }
+        .waarde .groot-getal { font-size: 30px; }
     }
 </style>

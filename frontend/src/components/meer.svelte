@@ -4,6 +4,7 @@
     import Navigation from './navigation.svelte';
     import Camera from './camera.svelte';
     import Kalibratie from './kalibratie.svelte';
+    import AandrijfLog from './aandrijflog.svelte';
     import Icoon from './Icoon.svelte';
     import { thema } from '../lib/telemetry.js';
 
@@ -11,6 +12,7 @@
         ['route', 'Route', 'route'],
         ['camera', 'Camera', 'camera'],
         ['stuur', 'Stuur', 'sleutel'],
+        ['log', 'Log', 'log'],
         ['weergave', 'Weergave', 'zon'],
     ];
     let deel = 'route';
@@ -39,6 +41,8 @@
         <Camera />
     {:else if deel === 'stuur'}
         <Kalibratie />
+    {:else if deel === 'log'}
+        <AandrijfLog />
     {:else}
         <section class="paneel">
             <h3>Weergave</h3>
@@ -60,7 +64,7 @@
 
 <style>
     .kiezer {
-        display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px;
+        display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px;
         background: var(--vlak); border: 1px solid var(--lijn); border-radius: var(--straal); padding: 4px;
     }
     .kiezer button {

@@ -6,6 +6,7 @@ import threading
 # Importeer de hardware-modules (pas de paden aan als jouw mappenstructuur iets anders heet)
 from app.hardware.motor_logic import MotorController
 from app.hardware.stepper_logic import StepperSteering
+from app.services.aandrijf_log import AandrijfLog
 
 class VehicleController:
     """
@@ -74,6 +75,17 @@ class VehicleController:
         self.rij_poort = None
         self._blokkade = None            # waarom de laatste rijopdracht geweigerd is
 
+        # 4c. Aandrijflog: elke tik van de regellus een regel (zie aandrijf_log.py).
+        #     _diag vult _control_step, _log_tik schrijft hem weg en zoekt de
+        #     overgangen die als gebeurtenis in de log komen.
+        self.aandrijf_log = AandrijfLog(rate_hz=self.motor_controller.rate_hz)
+        self._bron = "navigatie"
+        self._stuur_gevraagd = (0.0, 0.0)
+        self._diag = {}
+        self._vorig = {}
+        self._wielvenster = {}
+        self._wieltoestand = {}
+
         # 5. Start de regellus
         self.running = True
         self.control_thread = threading.Thread(target=self._control_loop, daemon=True)
@@ -96,7 +108,7 @@ class VehicleController:
         radius = self.wheelbase / tangens + (self.track_width / 2.0)
         return math.degrees(math.atan(self.wheelbase / radius))
 
-    def drive(self, speed_kmh, angle_degrees, allow_reverse=False, timeout_s=None):
+    def drive(self, speed_kmh, angle_degrees, allow_reverse=False, timeout_s=None, bron="navigatie"):
         """
         Het hoofdcommando voor navigatie en handmatige besturing.
 
@@ -116,6 +128,7 @@ class VehicleController:
 
         # 1. Stuur de twee voorwielen aan, elk onder zijn eigen Ackermann-hoek
         hoek_links, hoek_rechts = self._calculate_ackermann_steering(angle_degrees)
+        self._stuur_gevraagd = (hoek_links, hoek_rechts)
         self.stepper_steering.set_angles(hoek_links, hoek_rechts)
 
         # 2. Snelheid vastleggen; de regellus rampt ernaartoe.
@@ -124,6 +137,7 @@ class VehicleController:
         if abs(speed_kmh) < 0.1:
             speed_kmh = 0.0
         deadline = None if timeout_s is None else time.monotonic() + timeout_s
+        self._bron = bron
         self._target = (speed_kmh / 3.6, angle_degrees, deadline)
 
         self.logger.debug(
@@ -137,6 +151,7 @@ class VehicleController:
             self._target = (0.0, self._target[1], None)
             self._speed = 0.0
             self.motor_controller.stop()
+        self.aandrijf_log.gebeurtenis("noodstop")
         self.logger.warning("VOERTUIG NOODSTOP GEACTIVEERD.")
 
     @property
@@ -281,6 +296,8 @@ class VehicleController:
         motors = self.motor_controller
         snapshot = self._target
         target, angle, deadline = snapshot
+        diag = self._diag = {"Doel_kmh": target * 3.6, "Doel_hoek_deg": angle, "Bron": self._bron,
+                             "ERPM_Berekend_L": 0, "ERPM_Berekend_R": 0}
 
         # Geblokkeerd (verbinding weg, VESC-fout, vastgelopen wiel, stuur
         # antwoordt niet): stilstaan en het doel vergeten. Na herstel rijdt
@@ -296,6 +313,9 @@ class VehicleController:
         if deadline is not None and time.monotonic() > deadline:
             if target != 0.0:
                 self.logger.warning("Geen rijcommando meer ontvangen (dodemansknop): afremmen tot stilstand.")
+                self.aandrijf_log.gebeurtenis(
+                    f"dodemansknop: geen commando meer van {self._bron}, afremmen vanaf {target * 3.6:.1f} km/h")
+            diag["Dodemansknop"] = True
             self._forget(snapshot)
             target = 0.0
 
@@ -321,6 +341,7 @@ class VehicleController:
 
         factor_links, factor_rechts = self._wheel_factors(angle)
         v_min, v_max = self._center_speed_range(target, factor_links, factor_rechts)
+        diag.update(Factor_L=factor_links, Factor_R=factor_rechts, Min_kmh=v_min * 3.6)
         if target != 0.0:
             target = math.copysign(min(max(abs(target), v_min), v_max), target)
 
@@ -341,8 +362,10 @@ class VehicleController:
             speed = math.copysign(min(max(abs(speed), v_min), v_max), speed)
         self._speed = speed
 
-        motors.command(speed * factor_links * motors.erpm_per_mps,
-                       speed * factor_rechts * motors.erpm_per_mps, dt)
+        erpm_links = speed * factor_links * motors.erpm_per_mps
+        erpm_rechts = speed * factor_rechts * motors.erpm_per_mps
+        diag.update(ERPM_Berekend_L=round(erpm_links), ERPM_Berekend_R=round(erpm_rechts))
+        motors.command(erpm_links, erpm_rechts, dt)
 
     def _control_loop(self):
         """
@@ -364,7 +387,115 @@ class VehicleController:
                 if start - last_error_log > 5.0:
                     last_error_log = start
                     self.logger.exception(f"Fout in de regellus: {e}")
+            # De aandrijflog mag de regellus nooit stilzetten.
+            try:
+                self._log_tik(start)
+            except Exception as e:
+                if start - last_error_log > 5.0:
+                    last_error_log = start
+                    self.logger.exception(f"Fout in de aandrijflog: {e}")
             time.sleep(max(0.001, interval - (time.monotonic() - start)))
+
+    # Wielbewaking voor de aandrijflog, over een venster van VENSTER_S waarin
+    # hetzelfde (niet-nul) toerental gestuurd wordt:
+    # het wiel 'hapert' als het gemiddeld minder dan LOS_FRACTIE van het
+    # gestuurde haalt (komt niet los) of als het gemeten toerental over meer
+    # dan PENDEL_FRACTIE ervan slingert (pendelt, bv. 440-1230 bij 900).
+    # Eén melding per keer dat het begint, en een melding als het weer rustig loopt.
+    # Precies het trillen bij lage toeren; de stall-beveiliging kijkt pas bij hoge stroom.
+    VENSTER_S = 1.0
+    LOS_FRACTIE = 0.5
+    PENDEL_FRACTIE = 0.4
+
+    def _bewaak_wiel(self, key, wiel, online, now):
+        node = wiel.node
+        venster = self._wielvenster.setdefault(key, [])
+        cmd = wiel.erpm_cmd
+        if not online or cmd == 0 or (venster and venster[-1][1] != cmd):
+            venster.clear()
+        if online and cmd != 0:
+            venster.append((now, cmd, node.erpm))
+        while venster and now - venster[0][0] > self.VENSTER_S:
+            venster.pop(0)
+
+        toestand = None
+        if venster and now - venster[0][0] >= self.VENSTER_S * 0.9:
+            gemeten = [abs(e) for _, _, e in venster]
+            gem, laag, hoog = sum(gemeten) / len(gemeten), min(gemeten), max(gemeten)
+            if gem < self.LOS_FRACTIE * abs(cmd) or hoog - laag > self.PENDEL_FRACTIE * abs(cmd):
+                toestand = ("hapert", f"{cmd} eRPM gestuurd, gemeten {laag:.0f}-{hoog:.0f} "
+                                      f"(gemiddeld {gem:.0f})")
+        elif venster:
+            toestand = self._wieltoestand.get(key)   # venster nog niet vol: niets veranderen
+
+        vorig = self._wieltoestand.get(key)
+        naam = (toestand or (None,))[0]
+        if naam != (vorig or (None,))[0]:
+            if toestand:
+                self.aandrijf_log.gebeurtenis(
+                    f"wiel {node.name} {toestand[0]}: {toestand[1]}, {node.motor_current:.1f} A")
+            elif vorig and venster:
+                self.aandrijf_log.gebeurtenis(f"wiel {node.name} draait weer rustig ({node.erpm} eRPM)")
+        self._wieltoestand[key] = toestand
+
+    def _log_tik(self, now):
+        """Eén regel voor de aandrijflog, plus de overgangen als gebeurtenis."""
+        motors = self.motor_controller
+        log = self.aandrijf_log
+        d = dict(self._diag)
+        d["Gerampt_kmh"] = self._speed * 3.6
+
+        for key, kant in (("left", "L"), ("right", "R")):
+            wiel = getattr(motors, key)
+            node = wiel.node
+            online = motors._online(node, now)
+            d[f"ERPM_Verstuurd_{kant}"] = wiel.erpm_cmd
+            d[f"ERPM_Gemeten_{kant}"] = node.erpm
+            d[f"Motorstroom_{kant}_A"] = node.motor_current
+            d[f"Duty_{kant}"] = node.duty
+            d[f"Temp_FET_{kant}_C"] = node.temp_fet
+            d[f"Online_{kant}"] = online
+            d[f"Leeftijd_{kant}_ms"] = None if node.last_rx is None else round((now - node.last_rx) * 1000)
+            d[f"Foutcode_{kant}"] = motors._fault_code(node, now)
+
+            # Overgangen per wiel
+            boots = node.boots
+            if boots != self._vorig.get(f"boots_{key}", boots):
+                log.gebeurtenis(f"VESC {node.name} (ID {node.id}) is herstart")
+            self._vorig[f"boots_{key}"] = boots
+
+            self._bewaak_wiel(key, wiel, online, now)
+
+        accu = motors.battery_voltage()
+        d["Accu_V"] = accu
+        d["Accustroom_A"] = sum(w.node.input_current for w in (motors.left, motors.right)
+                                if motors._online(w.node, now))
+        d["CAN_TX_fouten"] = motors.bus.tx_errors
+        d["Stuur_L_deg"], d["Stuur_R_deg"] = self._stuur_gevraagd
+        d["Stuurfout"] = self.steering_fault
+        fout = self.drive_fault
+        d["Aandrijffout"] = fout
+        d["Geofence"] = self._blokkade
+
+        # Overgangen voor het hele voertuig
+        for sleutel, waarde, aan, uit in (
+            ("fout", fout, "aandrijving geblokkeerd: {}", "aandrijving weer vrij"),
+            ("geofence", self._blokkade, "geofence houdt tegen: {}", "geofence weer vrij"),
+            ("bron", self._bron, "bestuurd door: {}", None),
+        ):
+            if sleutel not in self._vorig:
+                self._vorig[sleutel] = waarde
+                if waarde and sleutel == "fout":
+                    log.gebeurtenis(aan.format(waarde))
+                continue
+            if waarde != self._vorig[sleutel]:
+                if waarde:
+                    log.gebeurtenis(aan.format(waarde))
+                elif uit:
+                    log.gebeurtenis(uit)
+                self._vorig[sleutel] = waarde
+
+        log.regel(d)
 
     def status(self):
         """Alle aandrijfdata voor /api/motors: VESC-telemetrie plus de rijopdracht."""
@@ -402,3 +533,4 @@ class VehicleController:
             self.control_thread.join(timeout=1.0)
         self.motor_controller.close()
         self.stepper_steering.close()
+        self.aandrijf_log.close()

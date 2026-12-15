@@ -4,7 +4,7 @@ import time
 import threading
 from typing import Optional
 from fastapi import APIRouter, Body, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, FileResponse
 from pydantic import BaseModel
 from app import vehicle_controller, navigator, ab_navigator, missie_volger, geofence, gps_system, config
 from app.services.missie_volger import MissieOpslag, controleer_naam
@@ -243,6 +243,9 @@ def info():
 def manual_drive(cmd: ManualDriveCommand):
     # Eén apparaat tegelijk: rijdt een ander, dan doet dit commando niets.
     if not bestuurder.neem(cmd.bron, cmd.speed_kmh != 0.0, vehicle_controller.manual_timeout_s):
+        if cmd.speed_kmh != 0.0:
+            vehicle_controller.aandrijf_log.gebeurtenis(
+                f"handmatig geweigerd: een ander apparaat rijdt ({bestuurder.huidige() or 'onbekend'})")
         return {"status": "blocked", "msg": f"een ander apparaat rijdt nu ({bestuurder.huidige() or 'onbekend'})"}
     # Niet via stop_alle_navigatie(): handmatig rijden is juist waar een
     # overbrugde geofence voor bedoeld is.
@@ -259,7 +262,7 @@ def manual_drive(cmd: ManualDriveCommand):
     # vooruit. Dodemansknop: de frontend herhaalt dit commando zolang er gereden
     # wordt; valt dat weg (wifi, telefoon op slot), dan stopt hij vanzelf.
     vehicle_controller.drive(cmd.speed_kmh, actual_angle, allow_reverse=True,
-                             timeout_s=vehicle_controller.manual_timeout_s)
+                             timeout_s=vehicle_controller.manual_timeout_s, bron="handmatig")
     fout = vehicle_controller.drive_fault
     if fout:
         return {"status": "blocked", "msg": fout}
@@ -268,6 +271,40 @@ def manual_drive(cmd: ManualDriveCommand):
     if (cmd.speed_kmh > 0 and not poort.vooruit) or (cmd.speed_kmh < 0 and not poort.achteruit):
         return {"status": "blocked", "msg": f"geofence: {poort.reden}"}
     return {"status": "driving"}
+
+# --- Aandrijflog (app/services/aandrijf_log.py): wat er naar de VESC's gaat en terugkomt ---
+@router.get("/aandrijflog")
+def aandrijflog_status(regels: int = 50, stap: int = 5):
+    return vehicle_controller.aandrijf_log.status(regels=min(max(regels, 1), 500), stap=stap)
+
+@router.post("/aandrijflog/start")
+def aandrijflog_start():
+    return {"status": "ok", "naam": vehicle_controller.aandrijf_log.start()}
+
+@router.post("/aandrijflog/stop")
+def aandrijflog_stop():
+    return {"status": "ok", "naam": vehicle_controller.aandrijf_log.stop()}
+
+@router.post("/aandrijflog/bewaar")
+def aandrijflog_bewaar():
+    """De laatste minuut uit het geheugen naar een bestand, ook zonder opname."""
+    naam = vehicle_controller.aandrijf_log.bewaar_terug()
+    if naam is None:
+        raise HTTPException(status_code=409, detail="nog niets in het geheugen")
+    return {"status": "ok", "naam": naam}
+
+@router.get("/aandrijflog/bestand/{naam}")
+def aandrijflog_download(naam: str):
+    pad = vehicle_controller.aandrijf_log.pad(naam)
+    if pad is None:
+        raise HTTPException(status_code=404, detail="logbestand niet gevonden")
+    return FileResponse(pad, media_type="text/csv", filename=naam)
+
+@router.delete("/aandrijflog/bestand/{naam}")
+def aandrijflog_verwijder(naam: str):
+    if not vehicle_controller.aandrijf_log.verwijder(naam):
+        raise HTTPException(status_code=404, detail="niet gevonden, of de opname loopt nog")
+    return {"status": "ok"}
 
 @router.get("/motors")
 def motors_status():

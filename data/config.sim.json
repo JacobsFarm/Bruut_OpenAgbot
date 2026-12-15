@@ -27,10 +27,10 @@
     "nav_timeout_s": 1.0
   },
   "battery": {
-    "_comment": "Alleen voor het dashboard en de ritlog. EGO 56 V, 5 Ah = 14S2P (VESC/README.md). De lading is een schatting uit de spanning; internal_resistance_ohm corrigeert de spanningsval onder stroom (zelf ijken: spanning in rust min spanning onder een bekende stroom, gedeeld door die stroom). Het verbruik komt uit de tellers van de VESC's, die op nul beginnen zodra de VESC's spanning krijgen.",
+    "_comment": "Alleen voor het dashboard en de ritlog. BatteryLabs MBH3+, 14S, 50 Ah. De lading is een schatting uit de spanning; internal_resistance_ohm corrigeert de spanningsval onder stroom (zelf ijken: spanning in rust min spanning onder een bekende stroom, gedeeld door die stroom). Het verbruik komt uit de tellers van de VESC's, die op nul beginnen zodra de VESC's spanning krijgen.",
     "cells": 14,
     "capacity_ah": 50.0,
-    "internal_resistance_ohm": 0.2
+    "internal_resistance_ohm": 0.1
   },
   "steering": {
     "_comment_limiet": "max_angle_degrees is de limiet per WIEL. De maximale middenhoek wordt daaruit afgeleid en ligt lager, omdat het binnenwiel bij Ackermann scherper staat.",

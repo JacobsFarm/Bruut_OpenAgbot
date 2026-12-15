@@ -19,12 +19,13 @@ LOG_COLUMNS = [
     "Aandrijving",
 ]
 
-# Rustspanning per cel -> lading in %, voor NMC-cellen zoals de Samsung
-# INR18650-25R in het EGO-pak. Een grove kromme: goed genoeg voor een balk op
-# het dashboard, niet om de laatste procenten op af te rekenen.
+# Rustspanning per cel -> lading in %, voor de DMEGC 18650 26E in de
+# BatteryLabs-accu (3,65 V nominaal). Het datasheet geeft geen kromme: dit is een
+# schatting voor dit celtype, goed genoeg voor een balk op het dashboard, niet om
+# de laatste procenten op af te rekenen.
 OCV_PER_CELL = (
-    (3.00, 0), (3.45, 5), (3.68, 10), (3.74, 20), (3.77, 30), (3.79, 40),
-    (3.82, 50), (3.87, 60), (3.92, 70), (3.98, 80), (4.06, 90), (4.20, 100),
+    (3.00, 0), (3.30, 5), (3.40, 10), (3.50, 20), (3.58, 30), (3.63, 40),
+    (3.70, 50), (3.78, 60), (3.87, 70), (3.96, 80), (4.06, 90), (4.17, 100),
 )
 
 
@@ -107,7 +108,7 @@ class MotorController:
         battery = config.get("battery", {})
         self.battery_cells = battery.get("cells", 14)
         self.battery_capacity_ah = battery.get("capacity_ah", 5.0)
-        self.battery_resistance_ohm = battery.get("internal_resistance_ohm", 0.2)
+        self.battery_resistance_ohm = battery.get("internal_resistance_ohm", 0.1)
 
         self.bus = VescBus(
             interface=cfg.get("can_interface", "socketcan"),

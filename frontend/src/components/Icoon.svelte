@@ -21,6 +21,7 @@
         waarschuwing: 'M12 4 2.5 20h19ZM12 10v4.5M12 17.5v0',
         volg: 'M12 3 19 20l-7-4-7 4Z',
         veld: 'M4 4h16v16H4ZM4 9h16M4 15h16',
+        log: 'M3 17l4-6 3 4 4-9 3 6h4M3 21h18',
     };
 </script>
 
