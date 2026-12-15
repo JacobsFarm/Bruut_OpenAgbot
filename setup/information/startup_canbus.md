@@ -1,6 +1,18 @@
 # Startup CAN-bus
 
-Op de Orin Nano (robot-PC) moet de CAN-bus na elke reboot of na het los- en vastmaken van de adapter opnieuw worden geactiveerd.
+Op de Orin Nano (robot-PC) moet de CAN-bus na elke reboot of na het los- en vastmaken van de adapter opnieuw worden geactiveerd. Dat gaat vanzelf na de eenmalige installatie hieronder.
+
+## Automatisch (eenmalig installeren)
+
+```bash
+sudo bash setup/install_can_autostart.sh
+```
+
+Daarna zet systemd de adapter aan bij het opstarten en bij het inpluggen. `python3 run.py` en `./start.sh` werken dan zonder wachtwoord. Andere bitrate: draai het script opnieuw met bijvoorbeeld `250000` erachter. Verwijderen: `--remove`.
+
+Werkt het niet? Kijk met `systemctl status bruut-can@can1`. Dat de service na afloop `inactive (dead)` is, is normaal: hij zet de bus aan en is dan klaar.
+
+Staat de bus op BUS-OFF, dan moet hij opnieuw gestart worden: trek de adapter los en steek hem weer in, of gebruik het handmatige commando.
 
 ## Welke interface?
 
@@ -11,7 +23,7 @@ Op de Orin Nano (robot-PC) moet de CAN-bus na elke reboot of na het los- en vast
 
 De app gebruikt `can_channel: "can1"` (zie `data/config.example.json`).
 
-## Activeren
+## Handmatig activeren
 
 ```bash
 sudo ip link set can1 down && sudo ip link set can1 type can bitrate 500000 loopback off && sudo ip link set can1 up
@@ -36,9 +48,5 @@ candump can1
 - **Geen frames / BUS-OFF:** controleer dat de VESC's aan staan, dat de bitrate 500000 is en dat de bus aan beide uiteinden een 120 Ω-afsluiting heeft. Voer daarna de `down`/`up`-stappen hierboven opnieuw uit.
 - **`can1` bestaat niet:** adapter niet herkend. Controleer de USB-kabel en `ip link`.
 - **Oude scripts noemen `can0`:** `VESC/vesc_slider_2_wheels.py` heeft `can0` in de header. Op deze machine moet dat `can1` zijn.
-
-## Automatisch bij opstarten (optioneel)
-
-Nog niet ingesteld. Kan met een systemd-service of udev-regel die bovenstaand commando uitvoert zodra `can1` verschijnt.
 
 Zie ook: `innomaker_usb2can_jetson_setup.json` en `VESC/README_DEV.md`.
