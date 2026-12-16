@@ -30,8 +30,10 @@ case "$BITRATE" in
     ''|*[!0-9]*) echo "Ongeldige bitrate: $BITRATE"; exit 1 ;;
 esac
 
-# Driver van de InnoMaker-adapter bij het opstarten laden
-echo gs_usb > "$MODULES"
+# Drivers bij het opstarten laden, in deze volgorde: eerst de CAN van de Jetson zelf
+# (mttcan) zodat die can0 blijft, dan de InnoMaker-adapter (gs_usb) als can1.
+# Andersom praat de app tegen de verkeerde poort.
+printf 'mttcan\ngs_usb\n' > "$MODULES"
 
 # Geen restart-ms: dat ondersteunt gs_usb niet (zie VESC/README_can.md)
 cat > "$SERVICE" <<UNIT
