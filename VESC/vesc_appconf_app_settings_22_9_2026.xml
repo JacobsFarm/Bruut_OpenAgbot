@@ -8,7 +8,7 @@
     <can_status_rate_2>5</can_status_rate_2>
     <can_status_msgs_r1>1</can_status_msgs_r1>
     <can_status_msgs_r2>30</can_status_msgs_r2>
-    <can_baud_rate>2</can_baud_rate>
+    <can_baud_rate>1</can_baud_rate>
     <pairing_done>0</pairing_done>
     <permanent_uart_enabled>1</permanent_uart_enabled>
     <shutdown_mode>7</shutdown_mode>

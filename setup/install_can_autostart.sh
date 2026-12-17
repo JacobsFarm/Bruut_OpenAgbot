@@ -2,8 +2,8 @@
 # Eenmalig draaien op de robot (Jetson): daarna komt de CAN-bus vanzelf online bij
 # het opstarten en bij het inpluggen van de USB2CAN-adapter, zonder wachtwoord.
 #
-# Gebruik:   sudo bash setup/install_can_autostart.sh            (500000 bit/s)
-#            sudo bash setup/install_can_autostart.sh 250000     (andere bitrate)
+# Gebruik:   sudo bash setup/install_can_autostart.sh            (250000 bit/s)
+#            sudo bash setup/install_can_autostart.sh 500000     (andere bitrate)
 #            sudo bash setup/install_can_autostart.sh --remove   (weer verwijderen)
 
 set -e
@@ -25,7 +25,7 @@ if [ "$1" = "--remove" ]; then
     exit 0
 fi
 
-BITRATE="${1:-500000}"
+BITRATE="${1:-250000}"
 case "$BITRATE" in
     ''|*[!0-9]*) echo "Ongeldige bitrate: $BITRATE"; exit 1 ;;
 esac

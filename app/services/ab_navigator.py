@@ -264,7 +264,7 @@ class ABNavigator:
         self.plan_versie += 1
 
         if self.drive_logger:
-            self.drive_logger.start_nieuwe_rit(navigatie_modus="AB_Missie")
+            self.drive_logger.start_nieuwe_rit(navigatie_modus="AB_Missie", werkbreedte_m=self.work_width_m)
 
         # Minimale draaicirkel uit de hardware (twee gestuurde voorwielen):
         # R_min = wielbasis / tan(max middenhoek). Een halve cirkel verplaatst

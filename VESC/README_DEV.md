@@ -11,7 +11,7 @@ voorwielen.
 | Motor | Quinder 8" 48V 550W · art. 10101025 |
 | Controller | VESC Classic 100V, twee stuks |
 | Vervangt | Quinder DC-controller 10301059 + Arduino/MCP4728-DAC |
-| Aansturing | Jetson · CAN 500 kbit/s · 2 × VESC |
+| Aansturing | Jetson · CAN 250 kbit/s · 2 × VESC |
 
 Bron van alle getallen hieronder: `CD-Quinder HUB motor specifications 2024-1`,
 de VESC Classic 100V datasheet, en eigen metingen aan de stock-controller en de
@@ -40,7 +40,7 @@ tacho) en zijn achteruit en remmen gewone commando's.
 
 ```
 Jetson ──CAN──┬── VESC links  (ID 0)
-              └── VESC rechts (ID 1)     500 kbit/s
+              └── VESC rechts (ID 1)     250 kbit/s
 ```
 
 Waarom beide controllers rechtstreeks aan de bus, en niet UART naar de ene en
@@ -71,7 +71,7 @@ op de seriële driver.
 | Parameter | Links | Rechts | Waarom |
 |---|---|---|---|
 | VESC ID | 0 | 1 | Moet uniek zijn; het is de onderste byte van elk CAN-adres |
-| CAN Baud Rate | 500k | 500k | Ruim genoeg voor twee knopen op 50 Hz, robuust over lengte |
+| CAN Baud Rate | 250k | 250k | Gelijk aan de BatteryLabs-accu (250k); ruim genoeg voor twee knopen op 50 Hz |
 | CAN Status Message Mode | 1 – 5 | 1 – 5 | Levert eRPM, stroom, duty, temperaturen, tacho en `v_in` zonder pollen |
 | CAN Status Rate | 50 Hz | 50 Hz | 20 ms per meting; snel genoeg voor stall- en runaway-detectie |
 | Multiple VESCs Over CAN | uit | uit | Die functie spiegelt één gascommando naar alle VESC's — aan betekent: niet kunnen sturen |
@@ -274,7 +274,7 @@ uitzoekwerk. De winst is dat er geen USB-connector meer in het stuurpad zit.
 Interface opbrengen op de Jetson:
 
 ```bash
-sudo ip link set can0 up type can bitrate 500000 restart-ms 100
+sudo ip link set can0 up type can bitrate 250000 restart-ms 100
 ```
 
 Zonder `restart-ms` blijft de interface dood na één bus-off. Gebruik
@@ -625,7 +625,7 @@ In deze volgorde, vóór het eerste veldgebruik:
 6. **Draairichting controleren.** Verkeerd om? Twee fasedraden wisselen.
 7. **ERPM-limiet verifiëren:** vol commando moet uitkomen op 3 900 ERPM.
 8. **Odometrie controleren:** één wielomwenteling met de hand = 300 tellen.
-9. **CAN-bus opbouwen:** unieke ID per board, 500 kbit/s, statusframes 1–5 op
+9. **CAN-bus opbouwen:** unieke ID per board, 250 kbit/s, statusframes 1–5 op
    50 Hz. Meet ~60 Ω tussen CANH en CANL met de accu los.
 10. **Timeout aantoonbaar maken:** laat een wiel draaien en trek de CAN-kabel
     eruit. Hij hoort binnen een halve seconde uit te vallen. Test dit één keer

@@ -4,6 +4,14 @@
     $: gps = $status.data;
     $: m = $motors.data;
     $: accu = m?.battery;
+    $: bms = accu?.bms;
+    $: pak = accu?.pack;
+
+    function duur(min) {
+        if (min === null || min === undefined) return '–';
+        const u = Math.floor(min / 60);
+        return u > 0 ? `${u} u ${String(Math.round(min % 60)).padStart(2, '0')} min` : `${Math.round(min)} min`;
+    }
     $: links = m?.wheels?.left;
     $: rechts = m?.wheels?.right;
     $: doet = bezigheid(gps, m);
@@ -30,6 +38,13 @@
     function ladingKleur(pct) {
         if (pct >= 40) return 'groen';
         if (pct >= 20) return 'oranje';
+        return 'rood';
+    }
+
+    // BatteryLabs: 20 Ready, 40 Ontladen, 50 Laden = goed; 10 Standby oranje; 30 / 70 rood
+    function toestandKleur(code) {
+        if (code === 20 || code === 40 || code === 50) return 'groen';
+        if (code === 10) return 'oranje';
         return 'rood';
     }
 
@@ -74,24 +89,94 @@
         </section>
 
         <section class="paneel">
-            <h3>Accu</h3>
+            <h3>Accu
+                {#if bms?.online}<span class="chip {toestandKleur(bms.state_code)}">{bms.state}</span>
+                {:else if bms?.frames}<span class="chip rood">geen CAN-data</span>{/if}
+            </h3>
             <div class="groot-getal">
                 {#if heeft(accu?.soc_pct)}{accu.soc_pct}<small> %</small>{:else}{fmt(accu?.voltage_v, 1)}<small> V</small>{/if}
             </div>
             {#if heeft(accu?.soc_pct)}
                 <div class="voortgang lading"><div class={ladingKleur(accu.soc_pct)} style="width: {accu.soc_pct}%"></div></div>
-                <div class="klein onder-getal">{fmt(accu.voltage_v, 1)} V · schatting uit de spanning</div>
+                <div class="klein onder-getal">
+                    {fmt(accu.voltage_v, 1)} V · {accu.source === 'accu' ? 'gemeld door de accu' : 'schatting uit de spanning (accu stuurt niets)'}
+                </div>
             {:else}
-                <div class="klein onder-getal">geen spanning van de VESC's</div>
+                <div class="klein onder-getal">geen spanning van de accu of de VESC's</div>
             {/if}
+            {#if m?.battery_guard?.level === 'stop'}
+                <div class="melding rood">Rijdt niet: {m.battery_guard.stop}</div>
+            {:else if m?.battery_guard?.level === 'afremmen'}
+                <div class="melding oranje">Rustiger: {Math.round(m.battery_guard.factor * 100)} % van de topsnelheid ({m.battery_guard.derate_reason})</div>
+            {/if}
+            {#each m?.battery_guard?.warnings ?? [] as w}
+                <div class="melding oranje">{w}</div>
+            {/each}
             <div class="regel"><span>Stroom / vermogen</span><b>{fmt(accu?.current_a, 1)} A / {fmt(accu?.power_w, 0)} W</b></div>
+            {#if bms?.online}
+                <div class="regel"><span>Waarvan aandrijving</span><b>{fmt(accu?.drive_current_a, 1)} A</b></div>
+                <div class="regel">
+                    <span>Temperatuur</span>
+                    <b>{bms.temp_min_c === bms.temp_max_c ? `${bms.temp_max_c}` : `${bms.temp_min_c} – ${bms.temp_max_c}`} °C</b>
+                </div>
+                <div class="regel">
+                    <span>Accu's actief / passief</span>
+                    <b class:let-op={bms.passive > 0}>{bms.active ?? '–'} / {bms.passive ?? '–'}</b>
+                </div>
+                {#if (bms.active ?? 0) + (bms.passive ?? 0) > 1}
+                    <div class="regel"><span>Lading laagste / hoogste</span><b>{bms.soc_min_pct} / {bms.soc_max_pct} %</b></div>
+                {/if}
+                <div class="regel">
+                    <span>Mag nu ontladen / laden</span>
+                    <b>{fmt(bms.max_discharge_a, 0)} A / {fmt(bms.max_charge_a, 0)} A</b>
+                </div>
+                <div class="regel"><span>Spanning min / max</span><b>{fmt(bms.min_discharge_v, 1)} / {fmt(bms.max_charge_v, 1)} V</b></div>
+                {#if bms.charger}<div class="regel"><span>Lader</span><b>aangesloten</b></div>{/if}
+                {#each bms.batteries as b}
+                    <div class="regel">
+                        <span>Accu {b.node}{b.master ? ' (master)' : ''}</span>
+                        <b class:let-op={!b.online}>
+                            {#if b.online}
+                                {b.soc_pct} % · {b.state} · {b.temp_c} °C{b.heating ? ' · verwarmt' : ''}{heeft(b.soh_pct) ? ` · SOH ${b.soh_pct} %` : ''}{heeft(b.cycles) ? ` · ${b.cycles} cycli` : ''}
+                            {:else}weg{/if}
+                        </b>
+                    </div>
+                {/each}
+            {/if}
+            {#if heeft(pak?.used_wh)}
+                <h4>Verbruik</h4>
+                <div class="regel">
+                    <span>Nu: wielen / overig</span>
+                    <b>{fmt(pak.power_w - (pak.other_w ?? 0), 0)} / {fmt(pak.other_w, 0)} W</b>
+                </div>
+                <div class="regel"><span>Gemiddeld (5 min)</span><b>{heeft(pak.avg_power_w) ? `${fmt(pak.avg_power_w, 0)} W` : 'na 30 s'}</b></div>
+                <div class="regel">
+                    <span>Nog tot {fmt(pak.reserve_pct, 0)} % reserve</span>
+                    <b class:let-op={heeft(pak.runtime_min) && pak.runtime_min < 30}>
+                        {fmt(pak.remaining_wh, 0)} Wh · {duur(pak.runtime_min)}
+                    </b>
+                </div>
+                <div class="regel">
+                    <span>Sinds start app</span>
+                    <b>{fmt(pak.used_wh, 0)} Wh{pak.charged_wh >= 1 ? ` (−${fmt(pak.charged_wh, 0)} teruggeladen)` : ''} · {fmt(pak.distance_m, 0)} m</b>
+                </div>
+                <div class="regel"><span>Per km</span><b>{heeft(pak.wh_per_km) ? `${fmt(pak.wh_per_km, 0)} Wh/km` : 'na 50 m rijden'}</b></div>
+                {#if heeft(pak.wh_since_charge)}
+                    <div class="regel"><span>Sinds laden (volgens accu)</span><b>{fmt(pak.wh_since_charge, 0)} Wh</b></div>
+                {/if}
+                <p class="klein voet">
+                    Resttijd: {pak.remaining_source === 'accu' ? 'resterende Ah volgens de accu' : 'lading × capaciteit'}
+                    gedeeld door het gemiddelde vermogen. Per hectare staat in de ritlog.
+                </p>
+                <h4>Aandrijving (tellers VESC's)</h4>
+            {/if}
             <div class="regel"><span>Verbruikt</span><b>{fmt(accu?.used_ah, 2)} Ah / {fmt(accu?.used_wh, 0)} Wh</b></div>
             <div class="regel"><span>Teruggeleverd</span><b>{fmt(accu?.regen_ah, 2)} Ah / {fmt(accu?.regen_wh, 0)} Wh</b></div>
             <div class="regel">
                 <span>Netto van {fmt(accu?.capacity_wh, 0)} Wh</span>
                 <b>{fmt(accu?.net_wh, 0)} Wh ({fmt(accu?.used_pct, 0)} %)</b>
             </div>
-            <p class="klein voet">Verbruik telt vanaf het moment dat de VESC's spanning kregen.</p>
+            <p class="klein voet">Alleen de aandrijving, vanaf het moment dat de VESC's spanning kregen.</p>
         </section>
 
         <section class="paneel">
@@ -201,6 +286,7 @@
     .lading .oranje { background: var(--oranje); }
     .lading .rood { background: var(--rood); }
     .voet { margin-top: 8px; }
+    h4 { margin: 14px 0 4px; font-size: 0.78rem; font-weight: 650; color: var(--inkt2); text-transform: uppercase; letter-spacing: 0.04em; }
     .melding { margin-bottom: 8px; }
     .regel + .melding { margin-top: 8px; }
 

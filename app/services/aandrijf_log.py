@@ -33,6 +33,13 @@ KOLOMMEN = [
     # Terug van de VESC's
     "Motorstroom_L_A", "Motorstroom_R_A", "Duty_L", "Duty_R",
     "Accu_V", "Accustroom_A", "Temp_FET_L_C", "Temp_FET_R_C",
+    # Van de BatteryLabs-accu zelf (leeg als die niets stuurt); Accustroom_A hierboven
+    # is alleen de aandrijving, Accu_stroom_pak_A alles wat uit de accu komt
+    "Accu_online", "Accu_pct", "Accu_stroom_pak_A", "Accu_temp_C", "Accu_toestand", "Accu_max_ontladen_A",
+    # Verbruik: vermogen van het pak, wat niet naar de wielen gaat, opgeteld sinds de app draait, resttijd
+    "Pak_W", "Overig_W", "Pak_verbruikt_Wh", "Resttijd_min",
+    # Accubewaking: 1 = vrij, lager = maximale snelheid teruggezet (zie batterylabs_can.BatteryGuard)
+    "Accu_factor",
     "Online_L", "Online_R", "Leeftijd_L_ms", "Leeftijd_R_ms",
     "Foutcode_L", "Foutcode_R", "CAN_TX_fouten",
     # Stuur: de gevraagde hoek per voorwiel (Ackermann), en waarom het stuur niet werkt

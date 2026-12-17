@@ -4,7 +4,7 @@
 Stuurt SET_RPM op 50 Hz naar beide VESC's en leest Status 1, 4 en 5 uit.
 Wielen vrij van de grond voordat je dit draait.
 
-    sudo ip link set can0 up type can bitrate 500000
+    sudo ip link set can0 up type can bitrate 250000
     pip install python-can
     python3 vesc_dual_slider.py
 """

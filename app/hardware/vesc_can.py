@@ -111,6 +111,7 @@ class VescNode:
         self.boots = 0             # herstarts gezien sinds de backend draait
 
         self.odo_counts = 0        # tacho-stappen, opgeteld sinds de backend draait
+        self.odo_abs_counts = 0    # idem, achteruit telt ook als afstand
         self.last_rx = None        # time.monotonic() van het laatste frame
         self._last_tacho = None
         self._last_seen = {}
@@ -177,6 +178,7 @@ class VescNode:
             step = tacho - self._last_tacho
             if abs(step) <= self.MAX_TACHO_STEP:
                 self.odo_counts += step
+                self.odo_abs_counts += abs(step)
         self._last_tacho = tacho
 
     def rates(self, now):
@@ -215,13 +217,17 @@ class VescBus:
 
     RETRY_S = 2.0
 
-    def __init__(self, interface="socketcan", channel="can0", bitrate=500000, host_id=254):
+    def __init__(self, interface="socketcan", channel="can0", bitrate=250000, host_id=254):
         self.logger = logging.getLogger(__name__)
         self.interface = interface
         self.channel = channel
         self.bitrate = bitrate
         self.host_id = host_id     # ons eigen adres, voor antwoorden van de VESC's
         self.nodes = {}
+        # Andere apparaten op dezelfde bus (de BatteryLabs-accu): krijgen elk
+        # standaard (11-bits) frame via handle(id, data, now) en mogen via
+        # tick(send_std, now) zelf iets vragen.
+        self.listeners = []
         self.bus = None
         self.error = None
         self.tx_errors = 0
@@ -233,6 +239,10 @@ class VescBus:
         self._open()
         self._thread = threading.Thread(target=self._rx_loop, daemon=True)
         self._thread.start()
+
+    def add_listener(self, listener):
+        self.listeners.append(listener)
+        return listener
 
     def add_node(self, vesc_id, name):
         node = VescNode(self, vesc_id, name)
@@ -304,8 +314,28 @@ class VescBus:
                 )
             return False
 
+    def send_std(self, arb_id, payload):
+        """Standaard 11-bits frame, voor andere apparaten dan de VESC's."""
+        bus = self.bus
+        if bus is None:
+            return False
+        msg = can.Message(arbitration_id=arb_id, data=payload, is_extended_id=False)
+        try:
+            with self._tx_lock:
+                bus.send(msg)
+            return True
+        except Exception:
+            self.tx_errors += 1
+            return False
+
     def _rx_loop(self):
         while self._running:
+            now = time.monotonic()
+            for listener in self.listeners:
+                try:
+                    listener.tick(self.send_std, now)
+                except Exception as e:
+                    self.logger.warning(f"[CAN] {type(listener).__name__}.tick: {e}")
             bus = self.bus
             if bus is None:
                 if time.monotonic() >= self._next_open:
@@ -319,7 +349,13 @@ class VescBus:
                 if self._running:
                     self._drop(f"ontvangen op {self.channel} mislukt: {e}")
                 continue
-            if msg is None or msg.is_error_frame or not msg.is_extended_id:
+            if msg is None or msg.is_error_frame:
+                continue
+            if not msg.is_extended_id:
+                data, now = bytes(msg.data), time.monotonic()
+                for listener in self.listeners:
+                    if listener.handle(msg.arbitration_id, data, now):
+                        break
                 continue
             self._dispatch(msg.arbitration_id, bytes(msg.data))
 

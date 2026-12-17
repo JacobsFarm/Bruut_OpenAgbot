@@ -23,6 +23,16 @@ GNSS_KOLOMMEN = [
     ("Grond_Lat", "grond_lat"), ("Grond_Lon", "grond_lon"),
 ]
 
+# Verbruik van deze rit, uit de oplopende tellers in de motorkolommen. Rit_Wh komt
+# van de accu (hele pak) als die praat, anders van de VESC's (alleen aandrijving).
+# Rit_ha = afstand x werkbreedte, inclusief kopakker en aanloop: een bovengrens.
+RIT_KOLOMMEN = ["Rit_Wh", "Rit_Wh_bron", "Rit_afstand_m", "Rit_Wh_per_km", "Rit_ha", "Rit_Wh_per_ha"]
+
+
+def _getal(x):
+    return x if isinstance(x, (int, float)) and not isinstance(x, bool) else None
+
+
 class DriveLogger:
     def __init__(self):
         self.log_file = None
@@ -31,7 +41,9 @@ class DriveLogger:
         if not os.path.exists(self.log_dir):
             os.makedirs(self.log_dir, exist_ok=True)
 
-    def start_nieuwe_rit(self, navigatie_modus="autonoom"):
+    def start_nieuwe_rit(self, navigatie_modus="autonoom", werkbreedte_m=None):
+        self.werkbreedte_m = werkbreedte_m
+        self._rit_basis = {}
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         self.log_file = os.path.join(self.log_dir, f"rit_{navigatie_modus}_{timestamp}.csv")
         
@@ -44,7 +56,7 @@ class DriveLogger:
                     "Stuurhoek", "Doel_kmh", "Echt_kmh",
                     "Afstand_tot_WP_m", "Lookahead_m", "Loop_Tijd_s",
                     "Afwijking_m", "Regelaar", *[k for k, _ in GNSS_KOLOMMEN],
-                    *MOTOR_KOLOMMEN
+                    *MOTOR_KOLOMMEN, *RIT_KOLOMMEN
                 ])
         except Exception:
             self.log_file = None
@@ -77,10 +89,38 @@ class DriveLogger:
                     round(dt, 4) if dt else 0.0,
                     "" if xte is None else round(xte, 3), regelaar,
                     *[gnss.get(k, "") if gnss.get(k) is not None else "" for _, k in GNSS_KOLOMMEN],
-                    *[motor.get(k, "") for k in MOTOR_KOLOMMEN]
+                    *[motor.get(k, "") for k in MOTOR_KOLOMMEN],
+                    *self._rit(motor),
                 ])
         except Exception:
             pass
+
+    def _rit(self, motor):
+        """De RIT_KOLOMMEN: verschil met de eerste regel van deze rit."""
+        basis = getattr(self, "_rit_basis", None)
+        if basis is None:
+            basis = self._rit_basis = {}
+
+        def sinds(sleutel, waarde):
+            if waarde is None:
+                return None
+            if sleutel not in basis:
+                basis[sleutel] = waarde
+            return waarde - basis[sleutel]
+
+        pak_wh, pak_terug = _getal(motor.get("Pak_verbruikt_Wh")), _getal(motor.get("Pak_geladen_Wh"))
+        if pak_wh is not None:
+            wh, bron = sinds("pak", pak_wh - (pak_terug or 0.0)), "accu"
+        else:
+            vesc, terug = _getal(motor.get("Verbruikt_Wh")), _getal(motor.get("Teruggeleverd_Wh"))
+            wh = sinds("vesc", None if vesc is None else vesc - (terug or 0.0))
+            bron = "vesc" if wh is not None else ""
+        afstand = sinds("afstand", _getal(motor.get("Afstand_m")))
+        per_km = wh / (afstand / 1000.0) if wh is not None and afstand and afstand >= 10.0 else None
+        ha = afstand * self.werkbreedte_m / 10000.0 if afstand is not None and getattr(self, "werkbreedte_m", None) else None
+        per_ha = wh / ha if wh is not None and ha and ha >= 0.001 else None
+        rond = lambda x, n: "" if x is None else round(x, n)
+        return [rond(wh, 1), bron, rond(afstand, 1), rond(per_km, 1), rond(ha, 4), rond(per_ha, 0)]
 
     def stop_log(self):
         if not self.log_file:

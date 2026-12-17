@@ -46,6 +46,8 @@
   // Aandrijf- en stuurproblemen horen op elk tabblad in beeld te staan: een missie die
   // stopt op een vastgelopen wiel zie je anders pas als je gaat zoeken.
   $: fout = m?.fault;
+  // Accubewaking: afremmen of een melding vooraf (stoppen staat al in 'fout').
+  $: bewaking = m?.battery_guard;
 
   async function vrijgeven() {
     try { await postJson('/api/motors/reset'); } catch (e) { /* de balk blijft staan */ }
@@ -117,6 +119,13 @@
           <span><b>Rijdt niet:</b> {fout}</span>
           {#if m.fault_latched}<button on:click={vrijgeven}>Vrijgeven</button>{/if}
         </div>
+      {/if}
+      {#if bewaking?.level === 'afremmen'}
+        <div class="balk oranje">
+          <span><b>Rustiger rijden</b> ({Math.round(bewaking.factor * 100)} % van de topsnelheid): {bewaking.derate_reason}</span>
+        </div>
+      {:else if bewaking?.level === 'let_op'}
+        <div class="balk oranje"><span><b>Accu:</b> {bewaking.warnings.join(' · ')}</span></div>
       {/if}
       {#if geofence?.overbrugd_s > 0}
         <div class="balk oranje">

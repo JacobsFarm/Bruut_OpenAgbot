@@ -4,6 +4,7 @@ import logging
 import threading
 
 # Importeer de hardware-modules (pas de paden aan als jouw mappenstructuur iets anders heet)
+from app.hardware.batterylabs_can import state_name
 from app.hardware.motor_logic import MotorController
 from app.hardware.stepper_logic import StepperSteering
 from app.services.aandrijf_log import AandrijfLog
@@ -83,6 +84,8 @@ class VehicleController:
         self._stuur_gevraagd = (0.0, 0.0)
         self._diag = {}
         self._vorig = {}
+        self._resttijd_min = None      # eens per seconde bijgewerkt in _log_tik
+        self._volgende_resttijd = 0.0
         self._wielvenster = {}
         self._wieltoestand = {}
 
@@ -167,6 +170,8 @@ class VehicleController:
         niet rijden; de navigators beeindigen hierop hun missie.
         """
         fout = self.motor_controller.fault
+        if fout is None and self.motor_controller.guard.stop:
+            fout = f"accu: {self.motor_controller.guard.stop}"
         if fout is None and self.steering_fault_stops:
             stuur = self.stepper_steering.fault
             if stuur is not None:
@@ -298,6 +303,8 @@ class VehicleController:
         target, angle, deadline = snapshot
         diag = self._diag = {"Doel_kmh": target * 3.6, "Doel_hoek_deg": angle, "Bron": self._bron,
                              "ERPM_Berekend_L": 0, "ERPM_Berekend_R": 0}
+        guard = motors.guard.update()
+        diag["Accu_factor"] = round(guard.factor, 2)
 
         # Geblokkeerd (verbinding weg, VESC-fout, vastgelopen wiel, stuur
         # antwoordt niet): stilstaan en het doel vergeten. Na herstel rijdt
@@ -338,6 +345,13 @@ class VehicleController:
                 self._blokkade = None
             if poort.max_kmh is not None and abs(target) > poort.max_kmh / 3.6:
                 target = math.copysign(poort.max_kmh / 3.6, target)
+
+        # Accu: rustiger rijden als de stroom in de buurt komt van wat de accu
+        # nu toestaat (38F), of bij een bijna lege accu. De ramp remt vanzelf af.
+        if guard.factor < 0.999 and target != 0.0:
+            cap = guard.factor * motors.max_erpm / motors.erpm_per_mps
+            if abs(target) > cap:
+                target = math.copysign(cap, target)
 
         factor_links, factor_rechts = self._wheel_factors(angle)
         v_min, v_max = self._center_speed_range(target, factor_links, factor_rechts)
@@ -470,6 +484,26 @@ class VehicleController:
         d["Accu_V"] = accu
         d["Accustroom_A"] = sum(w.node.input_current for w in (motors.left, motors.right)
                                 if motors._online(w.node, now))
+        bms = motors.bms
+        bms_online = bms.online(now)
+        d["Accu_online"] = bms_online
+        if bms_online:
+            d["Accu_V"] = bms.voltage
+            d["Accu_pct"] = bms.soc
+            d["Accu_stroom_pak_A"] = bms.current_a(now)
+            d["Accu_temp_C"] = bms.temp_max
+            d["Accu_toestand"] = state_name(bms.state)
+            d["Accu_max_ontladen_A"] = bms.max_discharge_a
+            d["Pak_W"] = bms.power_w(now)
+            d["Pak_verbruikt_Wh"] = bms.used_wh - bms.charged_wh
+            if d["Pak_W"] is not None and bms.voltage is not None:
+                d["Overig_W"] = d["Pak_W"] - (d["Accustroom_A"] or 0.0) * bms.voltage
+            if now >= self._volgende_resttijd:
+                self._volgende_resttijd = now + 1.0
+                self._resttijd_min = motors.battery_status()["pack"]["runtime_min"]
+            d["Resttijd_min"] = self._resttijd_min
+        accu_tekst = (state_name(bms.state) if bms_online
+                      else "stuurt geen CAN-data meer" if bms.last_rx is not None else None)
         d["CAN_TX_fouten"] = motors.bus.tx_errors
         d["Stuur_L_deg"], d["Stuur_R_deg"] = self._stuur_gevraagd
         d["Stuurfout"] = self.steering_fault
@@ -482,6 +516,8 @@ class VehicleController:
             ("fout", fout, "aandrijving geblokkeerd: {}", "aandrijving weer vrij"),
             ("geofence", self._blokkade, "geofence houdt tegen: {}", "geofence weer vrij"),
             ("bron", self._bron, "bestuurd door: {}", None),
+            ("accu", accu_tekst, "accu: {}", None),
+            ("accu_bewaking", self._accu_bewaking_tekst(), "accubewaking: {}", "accubewaking: weer normaal"),
         ):
             if sleutel not in self._vorig:
                 self._vorig[sleutel] = waarde
@@ -495,7 +531,22 @@ class VehicleController:
                     log.gebeurtenis(uit)
                 self._vorig[sleutel] = waarde
 
+        # Nieuwe accumeldingen (bijna leeg, stroom loopt op, kou): één keer melden
+        nu_meldingen = set(motors.guard.warnings)
+        for tekst in nu_meldingen - self._vorig.get("accu_meldingen", set()):
+            log.gebeurtenis(f"accu let op: {tekst}")
+            self.logger.warning(f"Accu: {tekst}")
+        self._vorig["accu_meldingen"] = nu_meldingen
+
         log.regel(d)
+
+    def _accu_bewaking_tekst(self):
+        g = self.motor_controller.guard
+        if g.stop:
+            return f"stop, {g.stop}"
+        if g.derate_reason:
+            return f"afremmen, {g.derate_reason.split(' ')[0]}"   # alleen de soort, niet elk getal
+        return None
 
     def status(self):
         """Alle aandrijfdata voor /api/motors: VESC-telemetrie plus de rijopdracht."""

@@ -409,7 +409,8 @@ class MissieVolger:
             self._spoor = []
         self.missie_nr += 1
         if self.drive_logger:
-            self.drive_logger.start_nieuwe_rit(navigatie_modus="Veldmissie")
+            self.drive_logger.start_nieuwe_rit(navigatie_modus="Veldmissie",
+                                               werkbreedte_m=(self.missie or {}).get("werkbreedte_m"))
         self.is_active = True
         self.state = "AANLOOP"
         self.status_message = f"Naar het {'hervatpunt' if hervat else 'startpunt'} ({afstand:.1f} m)"

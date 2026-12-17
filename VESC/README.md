@@ -9,7 +9,7 @@ gevoed uit een **EGO 56 V-accu**, aangestuurd door de Jetson over **CAN**.
 | Controller | VESC Classic 100V · 2× |
 | Accu | EGO 56 V, 5 Ah = **14S2P** · ~252 Wh |
 | Vervangt | Quinder DC-controller 10301059 + Arduino/MCP4728-DAC |
-| Aansturing | Jetson · CAN 500 kbit/s · ID 0 (links) en 1 (rechts) |
+| Aansturing | Jetson · CAN 250 kbit/s · ID 0 (links) en 1 (rechts) |
 | Topsnelheid | 6 km/h = 3 900 ERPM · **nooit boven 7 km/h** |
 
 Dit bestand is de **werkvolgorde en de instellingen**. De volledige onderbouwing —
@@ -163,7 +163,7 @@ onder ~1,4 km/h niet.
 | Parameter | Links | Rechts | |
 |---|---|---|---|
 | VESC ID | **0** | **1** | Onderste byte van elk CAN-adres; moet uniek zijn |
-| CAN Baud Rate | 500k | 500k | |
+| CAN Baud Rate | 250k | 250k | |
 | CAN Status Message Mode | 1 – 5 | 1 – 5 | Levert eRPM, stroom, duty, temperaturen, tacho en `v_in` zonder pollen |
 | CAN Status Rate | 50 Hz | 50 Hz | |
 | Multiple VESCs Over CAN | **uit** | **uit** | Die functie spiegelt één gascommando naar alle VESC's — aan betekent: niet kunnen sturen |
@@ -306,7 +306,7 @@ is een bus.
 
 ```bash
 ip link | grep can        # can0 -> goed
-sudo ip link set can0 up type can bitrate 500000 restart-ms 100
+sudo ip link set can0 up type can bitrate 250000 restart-ms 100
 candump can0              # statusframes van beide ID's op 50 Hz
 ```
 

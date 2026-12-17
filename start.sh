@@ -12,7 +12,7 @@
 cd "$(dirname "$(readlink -f "$0")")" || exit 1
 
 CAN_IF="can1"
-CAN_BITRATE=500000
+CAN_BITRATE=250000   # gelijk aan de VESC's en de BatteryLabs-accu
 DO_CAN=1
 DO_BROWSER=0
 DO_WAIT=0
@@ -45,16 +45,17 @@ done
 
 # --- CAN-bus ---
 # Na eenmalig 'sudo bash setup/install_can_autostart.sh' staat de bus al aan en is
-# hier geen wachtwoord nodig. Alleen als hij uit staat of op BUS-OFF hangt: sudo.
+# hier geen wachtwoord nodig. Alleen als hij uit staat, op BUS-OFF hangt of op een
+# andere snelheid staat: sudo.
 can_ok() {
     local info
     info="$(ip -details link show "$CAN_IF" 2>/dev/null)" || return 1
-    [[ "$info" == *[\<,]UP[,\>]* && "$info" != *BUS-OFF* ]]
+    [[ "$info" == *[\<,]UP[,\>]* && "$info" != *BUS-OFF* && "$info" == *"bitrate $CAN_BITRATE "* ]]
 }
 
 if [ "$DO_CAN" = 1 ]; then
     if can_ok; then
-        echo "[start] $CAN_IF staat al aan"
+        echo "[start] $CAN_IF staat al aan ($CAN_BITRATE bit/s)"
     else
         echo "[start] CAN-bus $CAN_IF activeren (sudo-wachtwoord kan gevraagd worden)"
         echo "[start] Tip: eenmalig 'sudo bash setup/install_can_autostart.sh' maakt dit automatisch"

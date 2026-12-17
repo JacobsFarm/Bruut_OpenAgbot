@@ -2,6 +2,7 @@ import math
 import time
 import logging
 
+from app.hardware.batterylabs_can import BatteryGuard, BatteryLabsPack
 from app.hardware.vesc_can import VescBus, fault_name
 
 # Kolommen die deze module aan elke ritlog toevoegt (zie log_snapshot()).
@@ -12,12 +13,20 @@ LOG_COLUMNS = [
     "Motorstroom_L_A", "Motorstroom_R_A", "Accustroom_L_A", "Accustroom_R_A",
     "Temp_FET_L_C", "Temp_FET_R_C", "Motortemp_model_L_C", "Motortemp_model_R_C",
     "Afstand_L_m", "Afstand_R_m",
-    # Accu
-    "Accu_V", "Accu_A", "Accu_W", "Accu_pct",
+    # Verbruik van het hele pak (uit de accu, sinds de app draait) en de schatting
+    "Pak_W", "Overig_W", "Gem_W_5min", "Pak_verbruikt_Ah", "Pak_verbruikt_Wh", "Pak_geladen_Wh",
+    "Rest_Wh", "Resttijd_min", "Afstand_m", "Wh_per_km", "Accu_Wh_sinds_laden",
+    # Accu (Accu_bron: 'accu' = van de BatteryLabs-accu zelf, 'vesc' = uit de VESC's geschat)
+    "Accu_V", "Accu_A", "Accu_W", "Accu_pct", "Accu_bron",
+    "Accu_toestand", "Accu_temp_min_C", "Accu_temp_max_C", "Accu_actief", "Accu_passief",
+    "Accu_max_ontladen_A", "Accu_max_laden_A", "Accu_lader", "Accu_waarschuwing",
+    "Accu_bewaking", "Accu_snelheidsfactor",
     "Verbruikt_Ah", "Verbruikt_Wh", "Teruggeleverd_Ah", "Teruggeleverd_Wh",
     # Toestand
     "Aandrijving",
 ]
+
+CELL_NOMINAL_V = 3.65   # DMEGC 26E, datasheet MBH3: 51,1 V nominaal voor 14S
 
 # Rustspanning per cel -> lading in %, voor de DMEGC 18650 26E in de
 # BatteryLabs-accu (3,65 V nominaal). Het datasheet geeft geen kromme: dit is een
@@ -109,16 +118,21 @@ class MotorController:
         self.battery_cells = battery.get("cells", 14)
         self.battery_capacity_ah = battery.get("capacity_ah", 5.0)
         self.battery_resistance_ohm = battery.get("internal_resistance_ohm", 0.1)
+        self.battery_reserve_pct = battery.get("reserve_pct", 10.0)
 
         self.bus = VescBus(
             interface=cfg.get("can_interface", "socketcan"),
             channel=cfg.get("can_channel", "can1"),
-            bitrate=cfg.get("can_bitrate", 500000),
+            bitrate=cfg.get("can_bitrate", 250000),
             host_id=cfg.get("host_can_id", 254),
         )
         self.left = _Wheel("left", self.bus.add_node(cfg.get("left_id", 1), "links"))
         self.right = _Wheel("right", self.bus.add_node(cfg.get("right_id", 2), "rechts"))
         self._wheels = (self.left, self.right)
+        # De BatteryLabs-accu praat op dezelfde bus (VESC/README_can.md)
+        self.bms = self.bus.add_listener(BatteryLabsPack(sdo_poll=battery.get("can_sdo_poll", True)))
+        # Bewaking: melden, afremmen of stoppen op wat de accu toestaat (regellus roept update())
+        self.guard = BatteryGuard(self.bms, battery.get("protection"))
 
         self._latched = None      # stall / oververhitting: blijft tot reset_faults()
         self._next_fault_poll = 0.0
@@ -253,29 +267,38 @@ class MotorController:
     # Uitlezen
     # ------------------------------------------------------------------
     def battery_voltage(self):
-        """Accuspanning; beide VESC's hangen aan hetzelfde pak."""
+        """Accuspanning: van de accu zelf, anders het gemiddelde van de VESC's."""
         now = time.monotonic()
+        if self.bms.online(now) and self.bms.voltage is not None:
+            return round(self.bms.voltage, 1)
         values = [w.node.v_in for w in self._wheels if w.node.v_in is not None and self._online(w.node, now)]
         return round(sum(values) / len(values), 1) if values else None
 
     def battery_status(self):
         """
-        De accu, opgebouwd uit beide VESC's: spanning, stroom, vermogen, een
-        geschatte lading en het verbruik. Het verbruik komt uit de tellers van
-        de VESC's; die beginnen op nul zodra de VESC's spanning krijgen, in de
-        praktijk dus bij het aansluiten van het pak.
+        De accu. Praat de BatteryLabs-accu op de bus, dan komen spanning,
+        stroom en lading van hem (het hele pak, ook de Jetson en de stuurmotoren).
+        Anders worden ze geschat uit beide VESC's. Het verbruik komt altijd uit de
+        tellers van de VESC's; die beginnen op nul zodra de VESC's spanning
+        krijgen, in de praktijk dus bij het aansluiten van het pak.
         """
         now = time.monotonic()
         nodes = [w.node for w in self._wheels]
         volt = self.battery_voltage()
-        amps = sum(n.input_current for n in nodes if self._online(n, now))
+        drive_amps = sum(n.input_current for n in nodes if self._online(n, now))
+        bms = self.bms.status(now)
+        from_bms = bms["online"]
+        bms_amps = bms["current_a"] if from_bms else None
+        amps = bms_amps if bms_amps is not None else drive_amps
         used_ah = sum(n.amp_hours for n in nodes)
         regen_ah = sum(n.amp_hours_charged for n in nodes)
         used_wh = sum(n.watt_hours for n in nodes)
         regen_wh = sum(n.watt_hours_charged for n in nodes)
 
         soc = None
-        if volt is not None and self.battery_cells:
+        if from_bms and bms["soc_pct"] is not None:
+            soc = bms["soc_pct"]
+        elif volt is not None and self.battery_cells:
             # Onder stroom zakt de spanning in; reken terug naar de rustspanning,
             # anders zakt de balk bij elke keer optrekken en veert hij terug.
             rest = volt + amps * self.battery_resistance_ohm
@@ -283,8 +306,10 @@ class MotorController:
 
         net_ah = used_ah - regen_ah
         return {
+            "source": "accu" if from_bms else "vesc",
             "voltage_v": volt,
             "current_a": round(amps, 1),
+            "drive_current_a": round(drive_amps, 1),
             "power_w": None if volt is None else round(volt * amps),
             "soc_pct": soc,
             "used_ah": round(used_ah, 3),
@@ -295,9 +320,56 @@ class MotorController:
             "net_wh": round(used_wh - regen_wh, 1),
             "used_pct": round(100.0 * net_ah / self.battery_capacity_ah, 1) if self.battery_capacity_ah else None,
             "capacity_ah": self.battery_capacity_ah,
-            "capacity_wh": round(self.battery_capacity_ah * self.battery_cells * 3.6),  # 3,6 V nominaal per cel
+            "capacity_wh": round(self.battery_capacity_ah * self.battery_cells * CELL_NOMINAL_V),
             "cells": self.battery_cells,
+            "bms": bms,
+            "pack": self._pack_usage(bms, soc, volt, drive_amps),
         }
+
+    def distance_m(self):
+        """Afgelegde weg sinds de app draait, gemiddelde van beide wielen, achteruit telt mee."""
+        counts = sum(w.node.odo_abs_counts for w in self._wheels) / len(self._wheels)
+        return counts / self.counts_per_rev * self.wheel_circumference_m
+
+    def _pack_usage(self, bms, soc, volt, drive_amps):
+        """
+        Verbruik van het hele pak en hoe lang het nog duurt. Alleen met de
+        BatteryLabs-accu op de bus; zonder blijft alles None.
+        - Overig_W: wat niet naar de wielen gaat (Jetson, stuurmotoren, camera).
+        - Rest_Wh: tot de reserve (battery.reserve_pct). Uit de resterende Ah
+          die de accu zelf meldt, anders uit de lading x capaciteit.
+        - Resttijd: Rest_Wh gedeeld door het gemiddelde vermogen van 5 minuten.
+        """
+        dist = self.distance_m()
+        out = {
+            "power_w": bms["power_w"], "other_w": None, "avg_power_w": bms["avg_power_w"],
+            "used_ah": None, "used_wh": None, "charged_wh": None,
+            "remaining_wh": None, "remaining_source": None, "runtime_min": None,
+            "reserve_pct": self.battery_reserve_pct,
+            "distance_m": round(dist, 1), "wh_per_km": None,
+            "wh_since_charge": bms["wh_since_charge"],
+        }
+        if not bms["online"]:
+            return out
+        out.update(used_ah=bms["used_ah"], used_wh=bms["used_wh"], charged_wh=bms["charged_wh"])
+        if bms["power_w"] is not None and volt is not None:
+            out["other_w"] = round(bms["power_w"] - drive_amps * volt)
+        nominal_v = self.battery_cells * CELL_NOMINAL_V
+        reserve_ah = self.battery_capacity_ah * self.battery_reserve_pct / 100.0
+        if bms["remaining_ah_reported"] is not None:
+            rest_ah, out["remaining_source"] = bms["remaining_ah_reported"] - reserve_ah, "accu"
+        elif soc is not None and self.battery_capacity_ah:
+            rest_ah, out["remaining_source"] = (soc - self.battery_reserve_pct) / 100.0 * self.battery_capacity_ah, "lading"
+        else:
+            rest_ah = None
+        if rest_ah is not None:
+            out["remaining_wh"] = round(max(rest_ah, 0.0) * nominal_v)
+            avg = bms["avg_power_w"]
+            if avg is not None and avg >= 5.0:
+                out["runtime_min"] = round(out["remaining_wh"] / avg * 60)
+        if dist >= 50.0 and bms["used_wh"]:
+            out["wh_per_km"] = round((bms["used_wh"] - bms["charged_wh"]) / (dist / 1000.0), 1)
+        return out
 
     def _distance_m(self, wheel):
         return round(wheel.node.odo_counts / self.counts_per_rev * self.wheel_circumference_m, 2)
@@ -357,6 +429,10 @@ class MotorController:
                 warnings.append(f"wiel {wheel.node.name} komt niet rond op zijn toerental")
 
         battery = self.battery_status()
+        guard = self.guard.status()
+        warnings.extend(w for w in guard["warnings"] if w not in warnings)
+        if guard["derate_reason"]:
+            warnings.append(f"rustiger rijden ({round(guard['factor'] * 100)} % van de topsnelheid): {guard['derate_reason']}")
         return {
             "can": {
                 "interface": self.bus.interface,
@@ -382,6 +458,7 @@ class MotorController:
             "accu_a": battery["current_a"],
             "accu_w": battery["power_w"],
             "battery": battery,
+            "battery_guard": guard,
             "wheels": {w.key: self._wheel_status(w, now) for w in self._wheels},
         }
 
@@ -389,6 +466,8 @@ class MotorController:
         """Eén regel aandrijfdata voor de ritlog, met de namen uit LOG_COLUMNS."""
         l, r = self.left, self.right
         battery = self.battery_status()
+        bms = battery["bms"] if battery["bms"]["online"] else {}
+        pack = battery["pack"]
         return {
             "ERPM_Doel_L": l.erpm_cmd,
             "ERPM_Doel_R": r.erpm_cmd,
@@ -412,6 +491,29 @@ class MotorController:
             "Accu_A": battery["current_a"],
             "Accu_W": battery["power_w"],
             "Accu_pct": battery["soc_pct"],
+            "Accu_bron": battery["source"],
+            "Pak_W": pack["power_w"],
+            "Overig_W": pack["other_w"],
+            "Gem_W_5min": pack["avg_power_w"],
+            "Pak_verbruikt_Ah": pack["used_ah"],
+            "Pak_verbruikt_Wh": pack["used_wh"],
+            "Pak_geladen_Wh": pack["charged_wh"],
+            "Rest_Wh": pack["remaining_wh"],
+            "Resttijd_min": pack["runtime_min"],
+            "Afstand_m": pack["distance_m"],
+            "Wh_per_km": pack["wh_per_km"],
+            "Accu_Wh_sinds_laden": pack["wh_since_charge"],
+            "Accu_toestand": bms.get("state"),
+            "Accu_temp_min_C": bms.get("temp_min_c"),
+            "Accu_temp_max_C": bms.get("temp_max_c"),
+            "Accu_actief": bms.get("active"),
+            "Accu_passief": bms.get("passive"),
+            "Accu_max_ontladen_A": bms.get("max_discharge_a"),
+            "Accu_max_laden_A": bms.get("max_charge_a"),
+            "Accu_lader": bms.get("charger"),
+            "Accu_waarschuwing": " | ".join(self.guard.warnings),
+            "Accu_bewaking": self.guard.level,
+            "Accu_snelheidsfactor": round(self.guard.factor, 2),
             "Verbruikt_Ah": battery["used_ah"],
             "Verbruikt_Wh": battery["used_wh"],
             "Teruggeleverd_Ah": battery["regen_ah"],

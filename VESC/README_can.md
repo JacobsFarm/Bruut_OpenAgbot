@@ -1,6 +1,6 @@
 # CAN wiring: Innomaker USB2CAN → VESC Classic 100V
 
-Innomaker USB2CAN Module (bare board, DB9 male, micro-USB) on a Jetson, talking to a VESC Classic 100V over CAN at 500 kbit/s.
+Innomaker USB2CAN Module (bare board, DB9 male, micro-USB) on a Jetson, talking to a VESC Classic 100V over CAN at 250 kbit/s.
 
 > **Never connect Pin 1 to 5 volt on the VSEC, its a 5 V output on both connectors.** The Innomaker is USB-powered, the VESC is battery-powered. Linking those two pins puts two supplies against each other, will blow up the controller and computer.
 
@@ -53,15 +53,81 @@ Measure across CAN_H and CAN_L with the battery disconnected and USB unplugged:
 
 Also check CAN_H→GND and CAN_L→GND: both must be high impedance. If not, there's a solder bridge in the DB9.
 
+## BatteryLabs batteries on the same bus
+
+The MBH3+ has CAN on two of the thin wires of its AS150U-M cable. Power, key and fuses: [README_wiring.md](README_wiring.md).
+
+> **Check before connecting.** The batteries run at **250 kbit/s** and so does the code. A VESC still on its default 500 kbit/s, or a Jetson where the steps below were not done, fills the whole bus with errors. Connect the battery CAN wires only when everything is on 250k.
+
+| Battery cable | Function | Innomaker DB9 | VESC CAN |
+|---|---|---|---|
+| thin **red** (pin 2) | CAN_H | pin 7 | pin 2 |
+| thin **black** (pin 3) | CAN_L | pin 2 | pin 3 |
+| thick black − | ground reference | via VESC GND to pin 3 | pin 4 (already on battery −) |
+
+Thin black is CAN_L, **not** ground, and yellow is not used. There is no separate CAN ground wire in the battery cable: battery − is the ground.
+
+Bus order and termination follow the main harness in `openagbot-CADdesigns/smart-panel/wiring/can`:
+
+```text
+[120 Ω] Jetson adapter ── VESCs ── battery ── other CAN devices ── end plug [120 Ω]
+        (jumper ON)
+```
+
+- The battery has **no termination** and the VESCs get none: only the Jetson adapter and the end plug.
+- In that harness CAN H is **yellow** and CAN L is **green**: battery thin red goes to yellow, thin black to green.
+- One straight line, twisted pair, stubs under 30 cm. Ground the cable shield at one end only.
+
+### Switching an existing robot to 250k
+
+Do all steps in one go, with the wheels off the ground. The code and scripts already default to 250k.
+
+1. Both VESCs, over **USB**, VESC Tool *App Settings → General*: `CAN_BAUD_250K`, write with ↑A, verify with ↓A.
+2. `data/config.json` on the robot (not in git): `vesc.can_bitrate` = `250000`.
+3. Reinstall the CAN service, otherwise it keeps setting the old rate at boot: `sudo bash setup/install_can_autostart.sh`.
+4. Check: `ip -details link show can1` says `bitrate 250000`, and `candump can1` shows the VESC frames.
+
+### What the battery sends
+
+Standard **11-bit** IDs, little endian, every 1000 ms. Source: BatteryLabs CAN BSI Guide v2.4, checked against a recording on the robot.
+
+| ID | Contents |
+|---|---|
+| `0x18F` | SOC (all / active batteries), voltage (÷1024), number of active / passive batteries |
+| `0x28F` | state (10 Standby, 20 Ready, 30 Disengaged, 40 discharging, 50 charging, 70 Error), current in whole A (+ = discharging), charger, min/max SOC, min/max temperature (−55) |
+| `0x38F` | what the battery allows right now: max charge voltage and current, max discharge current, min voltage (all ÷10) |
+| `0x48F` + n | per battery: permission to join, heating, cells, SOC, state, current, temperature |
+| `0x351`, `0x355`, `0x356`, `0x35A` | inverter format (Victron/Pylontech), not in the guide; `0x356` has the current in 0.1 A (− = discharging) and the temperature in 0.1 °C, `0x35A` the alarm bits |
+
+The master is node 15, further batteries 16, 17, …
+
+**In the app:** `app/hardware/batterylabs_can.py` reads all of this. When the battery talks, the dashboard and both logs take voltage, current (the whole pack, Jetson included) and SOC from the battery itself; otherwise they fall back to the estimate from the VESCs. The column `Accu_bron` in the trip log says which one (`accu` / `vesc`). Warnings: Error / Disengaged / Standby, passive batteries, alarm bits, current close to the allowed limit, temperature within 5 °C of the datasheet limits, and a battery that stops sending.
+
+**Battery guard** (`BatteryGuard`, settings in `battery.protection`): the goal is that the battery never cuts the power itself, because then the Jetson goes down too.
+
+| Level | When | What the robot does |
+|---|---|---|
+| warn | current above 65% of what the battery allows now (`0x38F`), SOC ≤ 10%, battery allows less than 30 A, temperature near the limits, battery stops sending | orange bar on every tab, event in the drive log; drives normally |
+| slow down | current above 80% of the allowed current (down to 40% of top speed at 100%), SOC ≤ 5%, voltage within 1.5 V of the minimum | lower top speed; recovers 10% per second |
+| stop | Error, Disengaged, Standby, charger connected, battery allows less than 15 A, SOC ≤ 3%, current over 100% for more than 5 s (held for 10 s) | drive fault: stands still, missions end, red bar |
+
+When the battery does not talk on CAN, the guard does nothing and the robot drives as before. `"enabled": false` keeps the warnings but never slows down or stops.
+
+**Consumption:** the app adds up current × voltage from the battery every 0.2 s (`Pak_verbruikt_Wh` in the logs, since the app started) and splits the power into wheels and everything else (`Overig_W`: Jetson, steering, camera). The remaining time is the energy left down to `battery.reserve_pct` (default 10%) divided by the average power of the last 5 minutes; the energy left comes from the remaining Ah the battery reports, otherwise from SOC × `capacity_ah`. The trip log also has the totals per trip: `Rit_Wh`, `Rit_Wh_per_km` and, for AB and field missions, `Rit_Wh_per_ha` (distance × working width, headland included, so the area is an upper bound).
+
+The app also asks each battery, one question every 2 s, for capacity, SOH, cycles and Wh since charging (SDO read, `0x600` + node). These are read requests only. Turn them off with `battery.can_sdo_poll` = `false`.
+
+To see everything on the bus, decoded: `python3 Single_script_code/can_monitor.py` (add `--log can.csv` to record).
+
 ## Bring it up on the Jetson
 
-The module is a gs_usb SocketCAN device. VESC defaults to 500 kbit/s.
+The module is a gs_usb SocketCAN device. Everything on this bus runs at 250 kbit/s; a new VESC defaults to 500 kbit/s and must be changed first.
 
 **On the Jetson Orin Nano (JetPack 6) the adapter is `can1`, not `can0`.** `can0` is the Orin's own CAN controller (mttcan). JetPack 6 also ships without `gs_usb`, so the driver is built with DKMS. The full steps are in [setup/information/innomaker_usb2can_jetson_setup.json](../setup/information/innomaker_usb2can_jetson_setup.json). The backend uses `vesc.can_channel` = `can1` from `data/config.json`.
 
 ```bash
 sudo ip link set can1 down
-sudo ip link set can1 type can bitrate 500000 loopback off
+sudo ip link set can1 type can bitrate 250000 loopback off
 sudo ip link set can1 up
 candump can1
 ```
@@ -74,13 +140,13 @@ candump can1
 
 | Setting | Value |
 |---|---|
-| CAN Baud Rate | `CAN_BAUD_500K` |
+| CAN Baud Rate | `CAN_BAUD_250K` |
 | CAN Mode | `VESC` |
 | VESC ID | `1`, `2`, `3`, `4` — unique per controller |
 | Can Status Rate 1 | `50` Hz, tick **Status 1** |
 | Can Status Rate 2 | `5` Hz, tick **Status 4** and **Status 5** |
 
-Status 1 at 50 Hz is the control loop; the rest belongs on the slow group. Four VESCs × 5 messages × 50 Hz is a quarter of the bus; Status 1 fast and the rest at 5 Hz is about 6%.
+Status 1 at 50 Hz is the control loop; the rest belongs on the slow group. Four VESCs × 5 messages × 50 Hz is about half of the bus at 250k; Status 1 fast and the rest at 5 Hz is about 15%.
 
 > **Write with ↑A, not ↑M.** VESC Tool keeps motor and app configuration separate, each with its own toolbar buttons. Writing App Settings with the motor-config button (↑M) silently discards them — the screen keeps showing your ticks while the controller never received them. Verify with ↓A: if the boxes survive a read-back, it landed.
 

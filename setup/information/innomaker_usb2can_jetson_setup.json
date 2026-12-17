@@ -34,8 +34,8 @@
     {
       "step": 5,
       "title": "Bring up the CAN interface",
-      "description": "Configure bitrate to 500 kbps, disable loopback for real hardware comms, and set the link to UP.",
-      "command": "sudo ip link set can1 down && sudo ip link set can1 type can bitrate 500000 loopback off && sudo ip link set can1 up"
+      "description": "Configure bitrate to 250 kbps, disable loopback for real hardware comms, and set the link to UP.",
+      "command": "sudo ip link set can1 down && sudo ip link set can1 type can bitrate 250000 loopback off && sudo ip link set can1 up"
     },
     {
       "step": 6,
