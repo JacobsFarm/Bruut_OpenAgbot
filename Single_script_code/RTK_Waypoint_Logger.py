@@ -9,7 +9,7 @@ import customtkinter as ctk
 # SETTINGS
 # ─────────────────────────────────────────────
 GPS_PORT        = "COM4"                  # Serial port for GPS (e.g., "COM4" for Windows, "/dev/ttyACM0" for Linux)
-GPS_BAUDRATE    = 115200                  # Baudrate for the GPS serial connection
+GPS_BAUDRATE    = 460800                  # ZED-X20D default (same as gps_baudrate in data/config.example.json)
 
 NTRIP_HOST      = "caster.centipede.fr"   # NTRIP Caster Host URL or IP
 NTRIP_PORT      = 2101                    # NTRIP Caster Port

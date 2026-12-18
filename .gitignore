@@ -59,7 +59,7 @@ data/**/*
 # Negeer alle inhoud van de weights folder
 weights/**/*
 # Behalve het notes.txt bestand
-!weights/notes.txt
+!weights/NOTES.txt
 
 # Algemene AI/Machine Learning bestandstypen
 *.h5

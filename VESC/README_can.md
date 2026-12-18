@@ -174,7 +174,7 @@ The Quinder has 20 poles = 10 pole pairs, so wheel RPM = eRPM ÷ 10. At standsti
 A useful check that does not depend on any status setting — ping controller 1 and watch for a reply:
 
 ```bash
-cansend can0 00001101#00
+cansend can1 00001101#00
 ```
 
 ## Troubleshooting
@@ -186,7 +186,7 @@ cansend can0 00001101#00
 | Silence, all counters zero | the VESC is not sending — Status boxes not ticked, or written with ↑M |
 | A single frame at power-up, then nothing | NOTIFY_BOOT works, so the link is fine; it is the status config |
 
-Check with `ip -details -statistics link show can0`. Note that a `cansend` on a bus with no second node **always** fails: nobody acknowledges the frame, the TX error counter climbs and the interface goes bus-off. That is CAN working as designed, not a broken adapter. Use `loopback on` to test the adapter by itself.
+Check with `ip -details -statistics link show can1`. Note that a `cansend` on a bus with no second node **always** fails: nobody acknowledges the frame, the TX error counter climbs and the interface goes bus-off. That is CAN working as designed, not a broken adapter. Use `loopback on` to test the adapter by itself.
 
 ## Cable build
 

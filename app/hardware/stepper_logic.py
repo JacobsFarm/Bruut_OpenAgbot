@@ -350,16 +350,6 @@ class StepperSteering:
             return None
         return self._from_motor(left, right)
 
-    def get_position(self):
-        """
-        Gemiddelde stuurhoek van beide voorwielen, oftewel de hoek van het
-        virtuele midden van de vooras. Dat is de waarde die de frontend toont.
-        """
-        positions = self.get_positions()
-        if positions is None:
-            return None
-        return (positions[0] + positions[1]) / 2.0
-
     def get_status(self):
         """Volledige status van de stuurcontroller als dict, of None."""
         reply = self._transaction("S:?")

@@ -47,6 +47,5 @@ candump can1
 
 - **Geen frames / BUS-OFF:** controleer dat de VESC's aan staan, dat de bitrate 250000 is en dat de bus aan beide uiteinden een 120 Ω-afsluiting heeft. Voer daarna de `down`/`up`-stappen hierboven opnieuw uit.
 - **`can1` bestaat niet:** adapter niet herkend. Controleer de USB-kabel en `ip link`.
-- **Oude scripts noemen `can0`:** `VESC/vesc_slider_2_wheels.py` heeft `can0` in de header. Op deze machine moet dat `can1` zijn.
 
 Zie ook: `innomaker_usb2can_jetson_setup.json` en `VESC/README_DEV.md`.

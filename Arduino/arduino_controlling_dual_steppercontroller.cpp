@@ -386,7 +386,7 @@ void handleSerial() {
 
 // ---------------------------------------------------------------------------
 void setup() {
-  // Zelfde baudrate als de Jetson setup en als de DAC-Arduino. Op de R4 Minima
+  // Zelfde baudrate als arduino_stepper_baudrate in de config. Op de R4 Minima
   // is Serial native USB CDC, dus dit getal wordt door de hardware genegeerd;
   // het staat er voor de consistentie en voor als je ooit naar Serial1 (D0/D1)
   // overstapt, waar het wel een echte UART-snelheid is.

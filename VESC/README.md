@@ -1,15 +1,15 @@
 # VESC instellen — Bruut OpenAgbot
 
 Twee **VESC Classic 100V** sturen elk een **Quinder 8" 48V 550W naafmotor** aan,
-gevoed uit een **EGO 56 V-accu**, aangestuurd door de Jetson over **CAN**.
+gevoed uit een **BatteryLabs MBH3+-accu (14S, 48 V)**, aangestuurd door de Jetson over **CAN**.
 
 | | |
 |---|---|
 | Motor | Quinder 8" 48V 550W · art. 10101025 · 2× |
 | Controller | VESC Classic 100V · 2× |
-| Accu | EGO 56 V, 5 Ah = **14S2P** · ~252 Wh |
+| Accu | BatteryLabs MBH3+ · 14S, 51,1 V nominaal · 50 Ah · Nor-off BMS · praat zelf op dezelfde CAN-bus |
 | Vervangt | Quinder DC-controller 10301059 + Arduino/MCP4728-DAC |
-| Aansturing | Jetson · CAN 250 kbit/s · ID 0 (links) en 1 (rechts) |
+| Aansturing | Jetson · CAN 250 kbit/s · ID 1 (links) en 2 (rechts) |
 | Topsnelheid | 6 km/h = 3 900 ERPM · **nooit boven 7 km/h** |
 
 Dit bestand is de **werkvolgorde en de instellingen**. De volledige onderbouwing —
@@ -118,8 +118,10 @@ geijkte startwaarden.
 ### Motor Settings → BMS
 
 **BMS Type → `Disabled`.** Dit scherm is voor een VESC-BMS die celspanningen over
-CAN doorgeeft. Een EGO-pak spreekt dat protocol niet. Laat je het op *VESC BMS*
-staan, dan staat er een begrenzer scherp die wacht op gegevens die nooit komen.
+CAN doorgeeft. De BatteryLabs-accu zit wel op dezelfde bus, maar met zijn eigen
+berichten (0x18F/0x28F/0x38F), niet met het VESC-BMS-protocol. Die leest de app
+zelf (`app/hardware/batterylabs_can.py`). Laat je het op *VESC BMS* staan, dan
+staat er een begrenzer scherp die wacht op gegevens die nooit komen.
 
 ### Motor Settings → Advanced
 
@@ -229,32 +231,31 @@ luchtstroom. Daarvoor is de stall-detectie.
 
 ## De accu
 
-Wat de teardowns en de DIY-gemeenschap over EGO 56 V-pakken melden, en wat het
-voor ons betekent:
+De robot rijdt op een **BatteryLabs MBH3+** (14S13P, DMEGC 18650-cellen, 50 Ah).
+De EGO 56 V-accu van de eerste VESC-proeven is eruit.
 
-* **De plus- en minklem gaan rechtstreeks naar de cellenstring, om de elektronica
-  heen.** De hoofdstroom loopt niet door de BMS.
-* **Er zit geen afschakel-MOSFET in.** De BMS beveiligt door over de `D`-pin
-  tegen het *gereedschap* te zeggen dat het moet uitschakelen — en een VESC is
-  geen EGO-gereedschap.
-
-| | Gevolg |
+| | |
 |---|---|
-| Afkoppelen tijdens remmen | **Kan niet** — er is geen schakelaar om te openen |
-| Overladen via regen | **Niemand vangt het af.** Geen cutoff, geen laadstroomlimiet, geen celbewaking |
-| Onderspanning per cel | Niet beschermd. Onze 42,0 V is de enige grens |
+| Spanning | nominaal 51,1 V · vol 58,8 V · leeg 39,2 V |
+| Laden | typisch 12 A, max 25 A, alleen 0–45 °C |
+| BMS | **Normally-off**: de accu staat pas onder spanning als de key-pin tegen plus (12–90 V) staat |
+| CAN | 250 kbit/s, op dezelfde bus als de VESC's (zie [README_can.md](README_can.md)) |
 
-Alles wat dit pak tijdens teruglevering beschermt is dus een instelling in onze
-VESC. Daarom ligt de regenband bewust laag.
+Wat dat voor de VESC-instellingen betekent:
 
-**Nog te meten:** wat een vol pak werkelijk aanwijst. EGO geeft 50,4 V nominaal
-op en de cellen zijn 4,2 V-types, dus 58,8 V is de theoretische bovengrens — maar
-de naam "56 V" volgt de conventie waarin het merkgetal 14 × 4,0 V is. Eén
-multimetermeting na het laden beslist de hele taperband.
+* **De BMS kan zelf afschakelen.** Anders dan bij het EGO-pak zit er een
+  schakelaar in de accu. Valt die weg tijdens remmen, dan heeft de teruglevering
+  geen plek meer. De regenband blijft daarom laag.
+* **De accu zegt zelf wat hij aankan.** Bericht 0x38F geeft de toegestane laad-
+  en ontlaadstroom. De app gebruikt die in de accubewaking (`battery.protection`
+  in de config): melden, rustiger rijden en stoppen. Dat werkt alleen als de accu
+  op de bus praat.
+* **De spanningsgrenzen passen nog.** Cutoff 42,0/40,0 V ligt boven de 39,2 V
+  ondergrens van het pak; regen-cutoff 56,0/57,5 V ligt onder de 58,8 V vol.
 
-**En meet wat de stock-controller doet.** Die heeft op déze machine met dít pak
-al geremd. Stroomtang om de plusdraad op een helling die hij nog houdt: meer dan
-6 A betekent dat onze −3 A conservatief is.
+**Nog te meten:** wat de accu doet bij teruglevering in een vol pak (schakelt de
+BMS af, of zakt de toegestane laadstroom in 0x38F naar nul?) en wat het pak
+werkelijk aanwijst direct na het laden.
 
 ---
 
@@ -298,20 +299,24 @@ JST-GH 4-polig: `1 = 5V uit`, `2 = CANH`, `3 = CANL`, `4 = GND`.
   de bundel weg bij de fasedraden.
 
 **Aan de Jetson-kant: een geïsoleerde socketcan-adapter.** De productpagina moet
-*SocketCAN*, *gs_usb* of *candleLight* noemen en hij moet als `can0` verschijnen
-— bijvoorbeeld een InnoMaker USB2CAN (ISO1050) of CANable Pro. Een goedkope
+*SocketCAN*, *gs_usb* of *candleLight* noemen. Op de Orin Nano verschijnt hij als
+`can1`, want `can0` is de eigen CAN-controller van de Jetson (mttcan).
+Bijvoorbeeld een InnoMaker USB2CAN (ISO1050) of CANable Pro. Een goedkope
 CH340-UART-brug is **niet** bruikbaar: die verschijnt als `/dev/ttyUSB0` en kan
 geen willekeurige 29-bits ID's sturen. Je hebt er **één** nodig, niet twee — CAN
 is een bus.
 
 ```bash
-ip link | grep can        # can0 -> goed
-sudo ip link set can0 up type can bitrate 250000 restart-ms 100
-candump can0              # statusframes van beide ID's op 50 Hz
+ip link | grep can        # can1 -> goed (can0 is de mttcan van de Jetson)
+sudo ip link set can1 down
+sudo ip link set can1 type can bitrate 250000 loopback off
+sudo ip link set can1 up
+candump can1              # statusframes van beide VESC's op 50 Hz, en de accu
 ```
 
-Zonder `restart-ms` blijft de interface dood na één bus-off. `setup/can0.service`
-doet dit bij elke boot.
+gs_usb kent geen `restart-ms`: na een bus-off helpt alleen down/up.
+`setup/install_can_autostart.sh` zet de bus bij elke boot aan, zie
+[setup/information/startup_canbus.md](../setup/information/startup_canbus.md).
 
 ---
 
@@ -351,7 +356,7 @@ Herbereken deze als je van band, tandwielkast, massa of accu wisselt.
 Invullen tijdens het in bedrijf stellen. Dit is de verantwoording van wat er
 werkelijk in de boards staat.
 
-| | Links (ID 0) | Rechts (ID 1) |
+| | Links (ID 1) | Rechts (ID 2) |
 |---|---|---|
 | Datum · serienummer · firmware | | |
 | Halltabel (8 getallen) | | |
@@ -376,11 +381,10 @@ Eenmalig, niet per board:
 
 ## Tot slot
 
-**Schrijf `vesc_mcconf_openagbot_bruut_500_watt_hubmotor.xml` niet naar een
-board.** Dat is het oude profiel van ánder materiaal; de motorparameters zijn
-niet van deze motor. De werkwijze is andersom: uitlezen, limieten invoeren,
-detectie draaien, en het resultaat **exporteren naar deze map**. Dát wordt het
-echte configbestand.
+De geëxporteerde instellingen van de boards staan in deze map:
+`vesc_mcconf_motor_settings_22_9_2026.xml` (motor) en
+`vesc_appconf_app_settings_22_9_2026.xml` (app). Na een firmware-flash of een
+nieuwe FOC-detectie: opnieuw exporteren en hier neerzetten, met de datum in de naam.
 
 Verdieping — waarom CAN en geen UART, waarom geen Arduino in het stuurpad, de
 vermogensbalans bij remmen, het Lisp-script, de openstaande vragen:

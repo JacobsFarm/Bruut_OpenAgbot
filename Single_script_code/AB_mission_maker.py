@@ -390,8 +390,7 @@ def teken_kaart(missie, bestand):
 
 def teken_gps_kaart(missie, bestand):
     """
-    Dezelfde missie, maar uitgezet in echte GPS-coordinaten - net als de kaart
-    die RTK_points_maker.py maakt. Handig om naast een luchtfoto of een
+    Dezelfde missie, maar uitgezet in echte GPS-coordinaten. Handig om naast een luchtfoto of een
     perceelsregistratie te leggen: je ziet meteen of de missie op het goede
     stuk land ligt en of de kopakkerbochten niet in de sloot uitkomen.
     """

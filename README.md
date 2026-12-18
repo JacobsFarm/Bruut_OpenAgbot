@@ -203,14 +203,14 @@ extensions. Implements (mower bar, dock-weed drill, liquid manure injector) are 
 | --- | --- |
 | `run.py` | Starts the backend and web interface on port 8000 |
 | `app/api/` | HTTP API (FastAPI) used by the web interface and the simulator |
-| `app/hardware/` | Drivers: GNSS (`gps_logic.py`), steering Arduino (`stepper_logic.py`), VESCs over CAN (`vesc_can.py`) |
+| `app/hardware/` | Drivers: GNSS (`gps_logic.py`), steering Arduino (`stepper_logic.py`), VESCs over CAN (`vesc_can.py`), BatteryLabs battery over CAN (`batterylabs_can.py`) |
 | `app/services/` | Navigation (AB line, mission follower, waypoints), vehicle controller, geofence, ride logger |
 | `app/vision/` | Camera and YOLO detection |
 | `frontend/` | Svelte web interface; `frontend/dist` is the committed build |
 | `data/` | `config.example.json`, `config.sim.json`, examples for AB lines and waypoints; your own config, missions and logs stay local |
 | `Arduino/` | Firmware for the dual stepper steering controller |
 | `VESC/` | VESC configuration, CAN notes and wiring |
-| `Single_script_code/` | Stand-alone tools: AB mission maker, RTK point logger, ride report, TensorRT conversion |
+| `Single_script_code/` | Stand-alone tools: AB mission maker, RTK point logger, ride report, route overlay, CAN monitor, TensorRT conversion (extra packages in its own `requirements.txt`) |
 | [openagbot-CADdesigns](https://github.com/JacobsFarm/openagbot-CADdesigns) | OpenSCAD and FreeCAD models of the robot (separate repo) |
 | `setup/` | Jetson, CAN and camera setup notes, hardware specs |
 | `docs/` | Design notes (field missions and geofence) and README images |

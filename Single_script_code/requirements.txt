@@ -1,0 +1,15 @@
+# Extra pakketten voor de losse scripts in deze map (niet nodig voor de app zelf).
+# pip install -r Single_script_code/requirements.txt
+numpy
+pandas
+scipy
+matplotlib
+pillow
+folium
+branca
+reportlab
+requests
+customtkinter
+pyserial
+python-can
+ultralytics

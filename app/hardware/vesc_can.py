@@ -210,14 +210,14 @@ class VescNode:
 class VescBus:
     """
     Eén CAN-bus voor alle VESC's, met een ontvangstthread die elk frame bij de
-    juiste VescNode aflevert. Is de bus er niet - adapter los, can0 down,
+    juiste VescNode aflevert. Is de bus er niet - adapter los, can1 down,
     python-can niet geïnstalleerd - dan blijft de backend gewoon draaien en
     probeert hij het elke RETRY_S seconden opnieuw.
     """
 
     RETRY_S = 2.0
 
-    def __init__(self, interface="socketcan", channel="can0", bitrate=250000, host_id=254):
+    def __init__(self, interface="socketcan", channel="can1", bitrate=250000, host_id=254):
         self.logger = logging.getLogger(__name__)
         self.interface = interface
         self.channel = channel
@@ -300,8 +300,8 @@ class VescBus:
                 bus.send(msg)
             return True
         except Exception as e:
-            # Meestal: niemand bevestigt het frame (VESC's uit) of can0 staat op
-            # BUS-OFF. gs_usb kent geen restart-ms, dus dan helpt alleen can0
+            # Meestal: niemand bevestigt het frame (VESC's uit) of de bus staat op
+            # BUS-OFF. gs_usb kent geen restart-ms, dus dan helpt alleen de interface
             # down/up. Melden, maar niet 100x per seconde.
             self.tx_errors += 1
             now = time.monotonic()

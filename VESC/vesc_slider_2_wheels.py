@@ -4,9 +4,9 @@
 Stuurt SET_RPM op 50 Hz naar beide VESC's en leest Status 1, 4 en 5 uit.
 Wielen vrij van de grond voordat je dit draait.
 
-    sudo ip link set can0 up type can bitrate 250000
+    sudo ip link set can1 up type can bitrate 250000  # gs_usb: geen restart-ms
     pip install python-can
-    python3 vesc_dual_slider.py
+    python3 VESC/vesc_slider_2_wheels.py
 """
 
 import struct
@@ -17,7 +17,7 @@ import tkinter as tk
 import can
 
 # --- Opstelling ------------------------------------------------------------
-CHANNEL = "can0"
+CHANNEL = "can1"       # InnoMaker USB2CAN; can0 is de eigen mttcan van de Orin
 VESC_1_ID = 1
 VESC_2_ID = 2
 

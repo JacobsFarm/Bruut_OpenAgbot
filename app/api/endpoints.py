@@ -116,12 +116,6 @@ class DirectPurePursuitCommand(BaseModel):
     lookahead_distance: float
     gain: float
 
-class DirectNavStartCommand(BaseModel):
-    lat: float
-    lon: float
-    target_speed_kmh: float
-    gain: float
-
 class SliderUpdateCommand(BaseModel):
     target_speed_kmh: float = None
     lookahead_distance: float = None
@@ -643,14 +637,6 @@ def start_pure_pursuit_direct(cmd: DirectPurePursuitCommand):
     navigator.start()
     return {"status": "Vloeiende route gestart"}
 
-@router.post("/nav/start_point_to_point")
-def start_point_to_point(cmd: DirectNavStartCommand):
-    stop_alle_navigatie()
-    navigator.lookahead_distance = 1.0 
-    navigator.load_route([{"lat": cmd.lat, "lon": cmd.lon}], cmd.target_speed_kmh)
-    navigator.start()
-    return {"status": "Directe route gestart"}
-
 @router.post("/nav/update_sliders")
 def update_sliders(cmd: SliderUpdateCommand):
     if cmd.target_speed_kmh is not None:
@@ -658,12 +644,6 @@ def update_sliders(cmd: SliderUpdateCommand):
     if cmd.lookahead_distance is not None:
         navigator.lookahead_distance = cmd.lookahead_distance
     return {"status": "Parameters geupdate"}
-
-@router.post("/stop_nav")
-def stop_navigation():
-    stop_alle_navigatie()
-    vehicle_controller.stop()
-    return {"status": "Gestopt"}
 
 @router.get("/video_feed")
 def video_feed():

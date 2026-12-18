@@ -15,7 +15,8 @@ voorwielen.
 
 Bron van alle getallen hieronder: `CD-Quinder HUB motor specifications 2024-1`,
 de VESC Classic 100V datasheet, en eigen metingen aan de stock-controller en de
-EGO-accu (12 sep 2026).
+EGO-accu die er toen nog in zat (12 sep 2026). Sinds december 2026 rijdt de robot
+op een BatteryLabs MBH3+ (14S, 50 Ah), zie *Voeding van deze machine*.
 
 ---
 
@@ -39,8 +40,9 @@ tacho) en zijn achteruit en remmen gewone commando's.
 ## Bus en adressering
 
 ```
-Jetson ──CAN──┬── VESC links  (ID 0)
-              └── VESC rechts (ID 1)     250 kbit/s
+Jetson ──CAN──┬── VESC links  (ID 1)
+              ├── VESC rechts (ID 2)     250 kbit/s
+              └── BatteryLabs-accu       (eigen berichten 0x18F/0x28F/0x38F)
 ```
 
 Waarom beide controllers rechtstreeks aan de bus, en niet UART naar de ene en
@@ -173,11 +175,11 @@ Er zijn twee soorten die allebei "USB naar CAN" heten en niet hetzelfde zijn.
 
 **Wel bruikbaar: een socketcan-adapter.** De productpagina noemt dan
 *SocketCAN*, *gs_usb*, *candleLight* of een mainline Linux-driver (`peak_usb`).
-Hij verschijnt als netwerkinterface `can0` en werkt met `ip link`, `candump` en
+Hij verschijnt als netwerkinterface (`can1` op deze Orin) en werkt met `ip link`, `candump` en
 python-can zonder verdere software.
 
 Een model dat aan alle eisen voldoet is de **InnoMaker USB2CAN-Module**: een
-STM32F0 met gs_usb-firmware (dus `can0`, driverloos vanaf kernel 5.4) en een
+STM32F0 met gs_usb-firmware (dus een socketcan-interface; op JetPack 6 wel de driver met DKMS bouwen) en een
 **ISO1050** als transceiver — letterlijk de geïsoleerde transceiver die hierboven
 wordt aanbevolen, met 1,5 kVDC/min isolatie. Hij heeft een **120 Ω terminator op
 een jumper** aan boord, en zowel een D-SUB 9 als een schroefklem. Alternatieven
@@ -185,7 +187,7 @@ in dezelfde categorie: CANable 2.0 / CANable Pro (geïsoleerd) en PEAK PCAN-USB.
 
 **Niet bruikbaar: een UART-CAN-brug met een CH340.** Dat zijn de goedkope
 €15-modules die je bedient met een meegeleverd Windows-programma en AT-commando's
-over een seriële poort. Ze verschijnen als `/dev/ttyUSB0`, nooit als `can0`. Je
+over een seriële poort. Ze verschijnen als `/dev/ttyUSB0`, nooit als een `canN`-interface. Je
 kunt er geen willekeurige 29-bits extended ID's mee sturen zonder hun protocol
 zelf na te bouwen, en het ontvangstverkeer hier — vijf statusframes per
 controller op 50 Hz, dus circa 500 frames per seconde — loopt tegen de
@@ -215,12 +217,11 @@ wielen aan de grond terwijl de hoofdschakelaar uit staat. Daar doet de isolatie
 van je CAN-adapter niets tegen; dat is waar de taper op `v_in`, de precharge en
 de sleepregels voor zijn. Zie *Remmen, hellingen en de accu*.
 
-**In deze machine pakt dat gunstig uit.** De Jetson hangt aan een EGO-omvormer
-(230 V AC) met zijn eigen netvoeding erachter, en de VESC's aan een 56 V
-EGO-accu. Tussen die twee zitten dus al twee transformatoren: de massa's zijn
-niet via de voeding verbonden. Zonder geïsoleerde adapter zou de CAN-massadraad
-de *enige* verbinding tussen beide domeinen worden — een dunne signaaldraad als
-massaverbinding tussen een zwevend 230 V-eiland en de accukring. Met de ISO1050
+**In deze machine pakt dat gunstig uit.** De Jetson krijgt 12 V uit een Mean Well
+DDR-120C-12 op de 48 V-bus. Die is galvanisch gescheiden (4 kVdc ingang-uitgang),
+dus de massa's van de Jetson en de accukring zijn niet via de voeding verbonden. Zonder geïsoleerde adapter
+zou de CAN-massadraad dan de *enige* verbinding tussen beide domeinen worden — een
+dunne signaaldraad als massaverbinding tussen het 12 V-eiland en de accukring. Met de ISO1050
 ertussen blijven ze gescheiden, en dat is hier dus geen halve maatregel maar
 echte scheiding.
 
@@ -232,7 +233,7 @@ echte scheiding.
 Jetson en kijk wat er verschijnt.
 
 ```bash
-ip link | grep can        # can0 -> goed
+ip link | grep can        # can1 -> goed (can0 is de mttcan van de Jetson)
 ls /dev/ttyUSB* /dev/ttyACM*   # alleen dit -> seriële brug, niet bruikbaar
 dmesg | tail -20          # welke driver hem heeft opgepakt
 ```
@@ -274,14 +275,16 @@ uitzoekwerk. De winst is dat er geen USB-connector meer in het stuurpad zit.
 Interface opbrengen op de Jetson:
 
 ```bash
-sudo ip link set can0 up type can bitrate 250000 restart-ms 100
+sudo ip link set can1 down
+sudo ip link set can1 type can bitrate 250000 loopback off
+sudo ip link set can1 up
 ```
 
-Zonder `restart-ms` blijft de interface dood na één bus-off. Gebruik
-`setup/can0.service` om dit bij elke boot te doen. Controleren of er verkeer is:
+gs_usb kent geen `restart-ms`: na een bus-off helpt alleen down/up.
+`setup/install_can_autostart.sh` doet dit bij elke boot. Controleren of er verkeer is:
 
 ```bash
-candump can0
+candump can1
 ```
 
 Je hoort dan van beide ID's statusframes op 50 Hz binnen te zien komen, ook
@@ -298,7 +301,7 @@ zonder dat de robotsoftware draait.
 | Motor Current Max | 15 A | 44% minder warmte dan 20 A (warmte schaalt met I²). Kost 25% piekkoppel |
 | Motor Current Max Brake | −10 A | Conservatief; regen belast dezelfde wikkeling |
 | Battery Current Max | 20 A | Motorspec: max output 20 A. De Quinder-controller limiteerde op 18 ±1 A |
-| Battery Current Max Regen | 0 A | Voorlopig — tot je gemeten hebt wat de EGO-accu aanneemt |
+| Battery Current Max Regen | −3 A | Laag gehouden: de BMS kan afschakelen, en wat de accu aanneemt staat live in 0x38F |
 | Absolute Maximum Current | 30 A | Vangnet ruim boven bedrijf, ruim onder wat 2,5 mm² aankan |
 | Battery Voltage Cutoff Start | 42,0 V | Motorspec: undervoltage 41 ±1 V |
 | Battery Voltage Cutoff End | 40,0 V | Volledig uit, onder de undervoltage-grens |
@@ -312,13 +315,11 @@ begrensd in tijd.
 
 ### Over het configbestand in deze map
 
-`vesc_mcconf_openagbot_bruut_500_watt_hubmotor.xml` is het **oude profiel van een
-ander board** en bevat motorparameters (R, L, flux linkage, halltabel) die niet
-van deze Quinder-motor zijn. Schrijf dat bestand dus niet blind naar een VESC.
-
-De werkwijze is andersom: sluit aan, doe **Read Motor Configuration**, voer de
-limieten hierboven in, draai de **FOC-detectie**, en exporteer daarna het
-resultaat naar deze map. Dat geëxporteerde bestand is het echte configbestand.
+`vesc_mcconf_motor_settings_22_9_2026.xml` en `vesc_appconf_app_settings_22_9_2026.xml`
+zijn de exports van de boards zoals ze nu ingesteld zijn (het oude profiel van
+een ander board is verwijderd). Wijzig je iets: sluit aan, doe **Read Motor
+Configuration**, voer de limieten in, draai zo nodig de **FOC-detectie**, en
+exporteer het resultaat weer naar deze map, met de datum in de naam.
 Een firmware-flash kan de configuratie resetten — controleer je limieten na
 élke flash.
 
@@ -536,25 +537,26 @@ tegen de 15 A motorlimiet aan dan tegen het vermogen — bovengrens, geen beloft
 
 | Verbruiker | Bron |
 |---|---|
-| Twee VESC's | 56 V EGO-accu (14S, vol 58,8 V) |
-| Jetson | EGO-omvormer 230 V AC, met de eigen netvoeding van de dev kit |
+| Twee VESC's | BatteryLabs MBH3+ (14S, 51,1 V nominaal, vol 58,8 V, leeg 39,2 V, 50 Ah) |
+| Jetson en router | 12 V uit een Mean Well DDR-120C-12 (geïsoleerd) op dezelfde 48 V-bus |
 
 Twee dingen volgen daaruit.
 
 **De regen-cutoff in de VESC is op dit pak gesneden.** Battery Voltage Regen
-Cutoff 56,0 V als begin en 57,5 V als eind horen bij een 14S EGO; wissel je van
-accutype, dan moeten die twee mee.
+Cutoff 56,0 V als begin en 57,5 V als eind horen bij een 14S-pak (vol 58,8 V);
+de BatteryLabs is ook 14S, dus ze kloppen nog. Wissel je naar een ander aantal
+cellen, dan moeten die twee mee.
 
-**Hangt de omvormer aan hetzelfde pak als de VESC's?** Zo ja, dan zakt je
-Jetson-voeding mee op het moment dat de aandrijving het hardst trekt — een
-20 A-piek uit een kuil is precies wanneer je hem niet wilt verliezen — en valt
-alles tegelijk uit als de BMS afschakelt. Een eigen accu voor de omvormer haalt
-dat koppel uit elkaar: de aandrijving mag dan leegraken zonder je brein mee te
-nemen. Reken bij één gedeeld pak in elk geval na of de omvormer zijn eigen
-laagspanningsgrens niet eerder haalt dan de 42 V waarop de VESC's terugregelen.
+**De DC-DC hangt aan hetzelfde pak als de VESC's.** De ingang zakt dus mee op
+het moment dat de aandrijving het hardst trekt — een 20 A-piek uit een kuil — en
+alles valt tegelijk uit als de BMS afschakelt. De 12 V-uitgang blijft staan zolang
+de ingang boven de ondergrens van de DDR-120C-12 blijft: die schakelt uit onder
+33 V, ruim onder de 42 V waarop de VESC's terugregelen. Vol vermogen levert hij
+vanaf 43,2 V; daaronder kan hij bij een volle belasting terugregelen.
 
-De EGO-accu néémt regen aan, maar **bij een vol pak valt de rem weg**. Dat is
-bekend EGO-gedrag en geldt voor élke volle accu. De overspanningsbeveiliging van
+Een accu néémt regen aan, maar **bij een vol pak valt de rem weg**. Dat geldt
+voor élke volle accu; de BatteryLabs meldt het zelf door de toegestane
+laadstroom in 0x38F te verlagen, of schakelt in het ergste geval af. De overspanningsbeveiliging van
 de VESC helpt niet: dit is een 100 V board en je pack gaat tot 58,8 V. Wat de
 VESC wél doet is de teruglevering afbouwen via Battery Voltage Regen Cutoff.
 Het bijpassende **snelheidsplafond zit nog niet in de software**:
@@ -670,7 +672,7 @@ Herbereken deze als je van band, tandwielkast, massa of accuspanning wisselt.
 | Massa (aslast) | 500 kg | Motorspec max axle load |
 | Hellingvermogen bij 6 km/h | 8,2 kW per eenheid sin θ | 500 × 9,81 × 1,667 |
 | Helling per ampère regen | ~0,6 % | 52 V ÷ 8 177 W, bij 6 km/h |
-| Accu vol | 58,8 V | EGO 14S × 4,2 V — hier is de regenruimte nul |
+| Accu vol | 58,8 V | 14S × 4,2 V — hier is de regenruimte nul |
 | Overspanningsgrens board | 100 V | Tientallen volts boven de accu |
 
 ---
@@ -690,4 +692,5 @@ startwaarden.
   tijdens remmen op een helling die hij nog wél houdt.
 * Wat doet de firmware bij hoge busspanning tijdens regen — taperen of een
   `OVER_VOLTAGE`-fout? Een fout betekent dat de motor er in één klap uit gaat.
-* Koppelt de BMS af bij een vol pak, of trekt de controller zich terug?
+* Koppelt de BMS af bij teruglevering in een vol pak, of zakt de toegestane
+  laadstroom in 0x38F eerst naar nul? Nog te meten.
