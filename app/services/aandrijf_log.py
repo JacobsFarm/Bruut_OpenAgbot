@@ -4,6 +4,9 @@ de VESC's gestuurd wordt, en wat die terugmelden. Bedoeld om te zien wat er mis
 of goed gaat met de aandrijving: trillen, een wiel dat niet loskomt, pendelen
 rond min_erpm, een weigering, de dodemansknop.
 
+Elke regel heeft ook de RTK-positie, zodat je van een met de hand gereden rit
+achteraf kunt zien waar hij reed (bv. om een veldgrens in te tekenen).
+
 Drie manieren om erbij te komen:
   * Live: de laatste regels en gebeurtenissen (GET /api/aandrijflog).
   * Opname: alles naar data/logs/aandrijving_<datum>_<tijd>.csv tot je stopt
@@ -44,11 +47,43 @@ KOLOMMEN = [
     "Foutcode_L", "Foutcode_R", "CAN_TX_fouten",
     # Stuur: de gevraagde hoek per voorwiel (Ackermann), en waarom het stuur niet werkt
     "Stuur_L_deg", "Stuur_R_deg", "Stuurfout",
+    # RTK/GNSS. Lat/Lon is het regelpunt van de robot, Antenne_Lat/Lon de master-antenne
+    # zelf. Leeg zonder fix; de ontvanger meet op 25 Hz, dus elke positie staat er twee keer.
+    "Fix_Soort", "Lat", "Lon", "Antenne_Lat", "Antenne_Lon", "Heading_deg", "Heading_Bron",
+    "GPS_kmh", "HDOP", "Sats", "Correctie_Leeftijd_s", "Pos_Leeftijd_s", "Hoogte_Grond_m",
     # Waarom hij niet (of anders) rijdt
     "Aandrijffout", "Geofence", "Dodemansknop", "Gebeurtenis",
 ]
 
 BESTAND = re.compile(r"^aandrijving_[0-9_]+(_terug)?\.csv$")
+
+# Een oudere positie dan dit is geen positie meer (ontvanger of USB weg).
+MAX_POSITIE_LEEFTIJD_S = 1.0
+
+
+def gnss_velden(pos):
+    """
+    De GNSS-kolommen uit GpsSystem.get_current_position(). Lat/lon als tekst met
+    9 decimalen: de getallen in de log worden op 3 decimalen afgerond, en dat
+    zou voor een positie 100 m zijn.
+    """
+    leeftijd = pos.get("positie_leeftijd_s")
+    vers = bool(pos.get("fix")) and leeftijd is not None and leeftijd <= MAX_POSITIE_LEEFTIJD_S
+    d = {"Fix_Soort": pos.get("fix_soort") if vers else "geen", "Pos_Leeftijd_s": leeftijd}
+    if not vers:
+        return d
+    for kolom, sleutel in (("Lat", "lat"), ("Lon", "lon"),
+                           ("Antenne_Lat", "antenne_lat"), ("Antenne_Lon", "antenne_lon")):
+        d[kolom] = f"{pos[sleutel]:.9f}"
+    if pos.get("heading_geldig"):
+        d["Heading_deg"] = pos.get("heading")
+        d["Heading_Bron"] = pos.get("heading_bron")
+    d["GPS_kmh"] = pos.get("speed_kmh")
+    d["HDOP"] = pos.get("hdop")
+    d["Sats"] = pos.get("sats")
+    d["Correctie_Leeftijd_s"] = pos.get("correctie_leeftijd_s")
+    d["Hoogte_Grond_m"] = pos.get("hoogte_grond_m")
+    return d
 
 
 class AandrijfLog:

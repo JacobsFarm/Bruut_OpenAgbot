@@ -31,6 +31,8 @@ vehicle_controller = VehicleController(config)
 # Valt de heading (THS) even weg, dan overbrugt de GNSS-laag dat met het
 # fietsmodel; daarvoor moet hij weten welke bocht er nu gestuurd wordt.
 gps_system.krommings_bron = vehicle_controller.kromming
+# De aandrijflog schrijft de RTK-positie mee.
+vehicle_controller.gps_bron = gps_system.get_current_position
 # Geofence (data/kaart.json): een poort in de regellus van de VehicleController,
 # dus geldig voor elke navigator en voor handmatig rijden.
 geofence = GeofenceBewaker(gps_system, config, kromming=vehicle_controller.kromming)

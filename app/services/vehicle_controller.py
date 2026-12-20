@@ -7,7 +7,7 @@ import threading
 from app.hardware.batterylabs_can import state_name
 from app.hardware.motor_logic import MotorController
 from app.hardware.stepper_logic import StepperSteering
-from app.services.aandrijf_log import AandrijfLog
+from app.services.aandrijf_log import AandrijfLog, gnss_velden
 
 class VehicleController:
     """
@@ -80,6 +80,7 @@ class VehicleController:
         #     _diag vult _control_step, _log_tik schrijft hem weg en zoekt de
         #     overgangen die als gebeurtenis in de log komen.
         self.aandrijf_log = AandrijfLog(rate_hz=self.motor_controller.rate_hz)
+        self.gps_bron = None            # functie die de RTK-positie geeft, zie app/__init__.py
         self._bron = "navigatie"
         self._stuur_gevraagd = (0.0, 0.0)
         self._diag = {}
@@ -510,6 +511,11 @@ class VehicleController:
         fout = self.drive_fault
         d["Aandrijffout"] = fout
         d["Geofence"] = self._blokkade
+        if self.gps_bron is not None:
+            try:
+                d.update(gnss_velden(self.gps_bron()))
+            except Exception as e:
+                d["Fix_Soort"] = f"fout: {e}"   # de rest van de regel toch bewaren
 
         # Overgangen voor het hele voertuig
         for sleutel, waarde, aan, uit in (
