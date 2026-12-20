@@ -141,7 +141,11 @@
     "max_afwijking_m": 1.5,
     "eind_marge_m": 0.3,
     "min_baan_m": 4.0,
-    "baan_uitloop_m": 0.4
+    "baan_uitloop_m": 0.4,
+    "_comment_keren": "Segmenten met richting achteruit (planner: heel veld, overlap mag) rijdt hij achteruit. Voor elke wissel van rijrichting remt hij af en kruipt hij met kruip_snelheid_kmh naar het keerpunt; binnen keer_marge_m ervan stopt hij, en onder keer_stil_kmh staat hij stil en gaat hij de andere kant op.",
+    "keer_marge_m": 0.12,
+    "keer_stil_kmh": 0.15,
+    "kruip_snelheid_kmh": 0.4
   },
   "navigation": {
     "lookahead_distance_m": 3.0,

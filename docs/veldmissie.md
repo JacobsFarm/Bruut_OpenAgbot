@@ -2,8 +2,10 @@
 
 Status 2026-11-11: **ingebouwd** zijn de kaart met geofence (geldt altijd, ook handmatig), de missievolger met het
 tabblad *Veldmissie*, snelheid per segment, wachten op vrijgave bij een oversteek, hervatten en de bulk-upload.
-**Nog niet**: het werktuig echt schakelen (de missievolger meldt alleen of het omlaag hoort) en achteruit rijden in
-een missie. Zie de lijst onderaan.
+**Nog niet**: het werktuig echt schakelen (de missievolger meldt alleen of het omlaag hoort). Zie de lijst onderaan.
+
+Status 2026-12-20: **achteruit rijden in een missie** zit erin, voor de planner-instelling *heel veld, overlap mag*
+(zie hieronder).
 
 De simulator (`openagbot-fieldsim`, map `F:\sim_world`) plant een **veldmissie**: eerst een aantal rondjes langs
 de rand (kopakker), dan het hart in rechte banen, met bochten die deze robot met zijn draaicirkel echt kan rijden,
@@ -84,6 +86,93 @@ missie (doorgetrokken = werken, gestreept = rijden met het werktuig omhoog, cyaa
 de robot met de omtrek die bewaakt wordt (rood als een richting dicht is) en de voortgang. Kaart en missie laad je
 er ook uit een bestand. Een dichte geofence staat als rode balk op **elk** tabblad.
 
+## Heel veld, overlap mag: hoek steken en K-bochten met achteruit
+
+Instelling in het missiepaneel van de sim (`allow_overlap` in de planner). Bedoeld voor werk waarbij dubbel over een
+stuk rijden geen kwaad doet: een camera die het gras fotografeert, een spotspuit die weet waar hij al was, maaien.
+Dan wil je liever het hele veld gedaan hebben dan in elke hoek een stukje laten liggen.
+
+- **Hoeken**: de rondjes worden niet afgerond. De robot rijdt de hoek in tot de neus bij de rand is, steekt
+  **achteruit** terug, gaat vooruit de bocht om tot voorbij het begin van de volgende kant, en steekt daar weer
+  achteruit in tot het werktuig vlak bij de rand is. Zo komt ook die kant tot in de hoek. Is dat te krap, dan
+  zoekt de planner een andere manoeuvre met achteruit (Reeds-Shepp) en pas daarna een afgeronde hoek.
+- **Punten en smalle kopakkers**: past een bocht tussen twee banen niet, dan eerst een K-bocht met achteruit en pas
+  daarna de baan inkorten.
+- Tijdens het keren is het werktuig **omhoog** (segmenten `keren` en `achteruit`).
+- Elke manoeuvre wordt getoetst met de echte omtrek: de neus 25 cm voor de vooras, 25 cm achter de achteras en het
+  werktuig als balk (op de achteras en 0,6 m erachter), 5 cm binnen het veld in de rijrichting. Dat is dezelfde
+  omtrek die de geofence hieronder bewaakt, zodat die niet ingrijpt in een hoek.
+- Een smalle gang buiten een hek rondom neemt de planner in deze modus niet mee: daar kom je niet in of uit zonder
+  over het hek te rijden.
+- De route kan dan **alleen met de missievolger**: de sim stuurt geen `waypoints.json` mee en weigert *rijden als
+  waypoints*.
+
+Wat het oplevert, uitgerekend op de percelen van `eigen_bedrijf` en de voorbeeldwereld (werkbreedte 3 m, 3
+rondjes; m2 die blijft liggen, en extra rijtijd):
+
+| Veld | Gemist zonder | Gemist met | Achteruit | Extra tijd |
+| --- | --- | --- | --- | --- |
+| perceel 1 | 82 m2 | 26 m2 | 28x, 89 m | +6 min |
+| perceel 4 (klein, hoekig) | 106 m2 | 23 m2 | 26x, 77 m | +6 min |
+| perceel 8 | 124 m2 | 29 m2 | 33x, 109 m | +8 min |
+| perceel 9 (punt) | 237 m2 | 145 m2 | 8x, 38 m | +2 min |
+| driehoek (voorbeeld) | 71 m2 | 11 m2 | 17x, 52 m | +4 min |
+
+Wat er nog ligt zit in spitse punten (een werktuig van 3 m past er niet in) en in een strook van ongeveer 0,5 m
+in de hoek zelf (het werktuig hangt 0,6 m achter de achteras).
+
+### Achteruit in de missievolger
+
+Een segment met `"richting": "achteruit"` rijdt de missievolger achteruit:
+
+- Sturen: pure pursuit voor een robot die met zijn achterkant vooruit rijdt (koers + 180 graden), de stuurhoek
+  gespiegeld. Het doelpunt ligt nooit voorbij het keerpunt.
+- Keerpunt (wissel vooruit/achteruit): op tijd afremmen, het laatste stuk kruipen (`missie.kruip_snelheid_kmh`),
+  binnen `missie.keer_marge_m` stoppen en pas als hij stilstaat (`missie.keer_stil_kmh`) het volgende segment in.
+  Status `KEREN`.
+- Voortgang: rond een keerpunt loopt het pad over zichzelf terug; de projectie zoekt dan niet voorbij het keerpunt
+  en niet terug in het segment van de andere richting.
+- Hervatten midden in een manoeuvre begint op de rand ervoor, vooruit.
+- De geofence bewaakt achteruit al (remweg achteruit, zie boven); de GNSS-positie houdt rekening met de rijrichting.
+
+## Efficiënt, stukjes missen mag
+
+Derde keuze bij *doel* in het missiepaneel (`efficient` in de planner), het omgekeerde van *heel veld*: tijd gaat
+boven dekking. Bijvoorbeeld als er per uur betaald wordt, of bij werk dat toch elke week terugkomt. Geen achteruit:
+de route kan ook als waypoints. *Heel veld* en *efficiënt* samen kan niet; dan wint *heel veld*.
+
+- **Deel voor deel**: valt het veld op een smalle hals uiteen, dan maakt de robot eerst het ene deel helemaal af
+  (rondjes naar binnen en de vakken erin), en gaat dan pas naar het volgende deel. Normaal rijdt hij per rondje
+  heen en weer tussen de delen, en daarna nog eens voor de vakken.
+- **Rijrichting per vak**: elk vak krijgt zijn eigen beste richting. Een pootje aan een lang veld gaat dan met een
+  paar banen in de lengte, in plaats van met veel korte banen dwars en bij elke baan een bocht.
+- **Weglaten wat meer rijden dan werk kost** (`min_cell_eff_pct`, standaard 50 %): een vak waar de bochten en de
+  rit erheen langer zijn dan het werk, en een los binnenrondje in een punt waar de rit erheen langer is dan het
+  rondje zelf. Een binnenrondje met vakken erin blijft altijd: daar keren die vakken op.
+- **Korte baantjes vallen weg**: korter dan een halve draaicirkel plus een werkbreedte (ongeveer 12 m). Ook een
+  laatste baan die voor meer dan de helft over zijn buurman ligt valt weg. Dan blijft er een strook van minder dan
+  een halve werkbreedte liggen.
+- **Geen lussen**: een bocht die een hele lus moet maken om te passen, wordt liever opgelost door de banen in te
+  korten.
+- **Rijrichting kiezen**: bij het kiezen van de rijrichting telt elk extra vak mee, en ook wat er bij die richting
+  blijft liggen.
+- **Overgangen** (werktuig omhoog, over de al bewerkte kopakker) gaan op de snelheid van de rondjes, niet op die
+  van de bochten.
+
+Uitgerekend op `eigen_bedrijf` en de voorbeeldwereld (werkbreedte 3 m, 3 rondjes; rijtijd, en de m² die blijft liggen):
+
+| Veld | Normaal | Efficiënt |
+| --- | --- | --- |
+| perceel 1 (lang, met pootje) | 146 min, 82 m² | 114 min, 849 m² |
+| perceel 3 (verboden strook in het midden) | 364 min, 157 m² | 339 min, 305 m² |
+| perceel 8 | 116 min, 124 m² | 113 min, 178 m² |
+| perceel 15 (valt op een hals in tweeën) | 186 min, 97 m² | 150 min, 141 m² |
+| perceel 12 | 74 min, 40 m² | 70 min, 43 m² |
+| driehoek, achterkamp, lange akker (voorbeeld) | gelijk | gelijk |
+
+Bij velden die al netjes rechthoekig zijn valt er weinig te winnen. Daar kiest de planner hetzelfde als normaal,
+en efficiënt is nooit trager. De winst zit in rare vormen: pootjes, punten, en velden die in delen uiteenvallen.
+
 ## API
 
 ```
@@ -151,7 +240,7 @@ eronder is het oorspronkelijke voorstel.
 | 4. Werktuig omhoog/omlaag | **open**: `werktuig_omlaag` wordt gemeld, er is nog geen `WerktuigController`, voorloop of naloop |
 | 5. Geofence | gedaan, en breder dan voorgesteld: ook zonder missie en bij handmatig rijden, uit `data/kaart.json` |
 | 6. Hervatten | gedaan, zonder Dubins-aanloop: hervatten kan binnen 30 m van het hervatpunt |
-| 7. Achteruit (K-bocht) | **open** |
+| 7. Achteruit (K-bocht) | gedaan voor *heel veld, overlap mag*: hoek steken en K-bochten (zie boven) |
 | 8. Doorgangen | gedaan: snelheid per segment, breedtebewaking en wachten op vrijgave |
 
 ### 1. Bulk-upload van waypoints en missies
@@ -315,7 +404,8 @@ De velden van één veld (zonder `soort`) zijn die van versie 1 hieronder, plus 
 - Segmenten sluiten op elkaar aan (eind van het ene = begin van het volgende), in rijvolgorde.
 - `type`: `rondje` (kopakker), `baan` (recht, alleen begin en eind), `bocht` (tussen twee banen, Dubins),
   `overgang` (naar een volgend rondje, vak of de kopakker; bij een rondje naar het volgende rondje blijft het
-  werktuig omlaag).
+  werktuig omlaag), `keren` (vooruit in een manoeuvre) en `achteruit` (met `"richting": "achteruit"`).
+- `richting`: `vooruit` (standaard, mag ontbreken) of `achteruit`.
 - `koers_deg`: kompaskoers per punt (0 = noord, met de klok mee), voor de kromming-voorsturing en de logging.
 - Coördinaten in ETRS89 lat/lon, zelfde als de rest van OpenAgbot.
 

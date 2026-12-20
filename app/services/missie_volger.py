@@ -16,6 +16,10 @@ het werktuig omlaag hoort.
   - Snelheid per segment, en op tijd afremmen voor een langzamer segment.
   - Een doorgang met 'bevestigen' (oversteek over een weg): stoppen aan het
     begin en wachten op vrijgave.
+  - Segmenten met "richting": "achteruit" (planner met 'heel veld, overlap
+    mag': hoek insteken en terugsteken, K-bocht in een punt) rijdt hij
+    achteruit. Voor elke wissel van rijrichting remt hij af tot stilstand op
+    het keerpunt; pas als hij stilstaat gaat het volgende segment in.
   - De voortgang staat in data/missie_voortgang.json, zodat een missie na een
     stop (accu, storing, geofence) hervat kan worden.
 
@@ -72,6 +76,8 @@ def controleer_missie(data):
                 raise ValueError(f"segment {i}: punt {p!r} is geen geldige positie")
         if float(sg.get("snelheid_kmh", 0.0)) <= 0.0:
             raise ValueError(f"segment {i}: snelheid_kmh ontbreekt")
+        if sg.get("richting", "vooruit") not in ("vooruit", "achteruit"):
+            raise ValueError(f"segment {i}: richting moet vooruit of achteruit zijn, niet {sg.get('richting')!r}")
     return data
 
 
@@ -103,6 +109,7 @@ def samenvatting(naam, data):
         "werkbreedte_m": data.get("werkbreedte_m"),
         "geofence": bool(data.get("geofence")),
         "afgekeurd": onveilig(data),
+        "achteruit": sum(1 for sg in segmenten if sg.get("richting") == "achteruit"),
     }
 
 
@@ -190,6 +197,7 @@ class Pad:
                 "doorgang": sg.get("doorgang"),
                 "breedte_m": doorgang.get("breedte_m"),
                 "veld": sg.get("veld"),
+                "richting": -1 if sg.get("richting") == "achteruit" else 1,
             })
         if len(self.px) < 2:
             raise ValueError("het pad van de missie heeft geen lengte")
@@ -259,6 +267,21 @@ class Pad:
             k += 1
         return k
 
+    def keert_na(self, k):
+        """Wisselt de rijrichting aan het eind van segment k?"""
+        return k + 1 < len(self.segmenten) and self.segmenten[k + 1]["richting"] != self.segmenten[k]["richting"]
+
+    def keert_voor(self, k):
+        """Wisselde de rijrichting aan het begin van segment k?"""
+        return k > 0 and self.segmenten[k - 1]["richting"] != self.segmenten[k]["richting"]
+
+    def manoeuvre_begin(self, k):
+        """Eerste segment van de manoeuvre (keren / achteruit) waar segment k in zit, of k zelf."""
+        while k > 0 and (self.segmenten[k]["richting"] < 0 or self.segmenten[k]["type"] in ("keren", "achteruit")
+                         or self.keert_voor(k)):
+            k -= 1
+        return k
+
 
 class MissieVolger:
     def __init__(self, gps_system, vehicle_controller, config, geofence=None):
@@ -285,6 +308,9 @@ class MissieVolger:
         self.min_baan_m = float(c.get("min_baan_m", 4.0))
         self.baan_uitloop_m = float(c.get("baan_uitloop_m", 0.4))
         self.rem_mps2 = 0.8 * float(config.get("vehicle", {}).get("decel_mps2", 0.8))
+        self.keer_marge_m = float(c.get("keer_marge_m", 0.12))       # zo dicht bij een keerpunt: stoppen
+        self.keer_stil_kmh = float(c.get("keer_stil_kmh", 0.15))     # onder deze snelheid staat hij stil
+        self.kruip_kmh = float(c.get("kruip_snelheid_kmh", 0.4))     # laatste stukje naar een keerpunt
         self.max_kmh = None                  # bovengrens uit de webinterface (None = snelheden van de missie)
 
         self.bewaker = GnssBewaker(config)
@@ -300,12 +326,13 @@ class MissieVolger:
         self.opgepakt = False
         self.werktuig_omlaag = False
         self.vrijgegeven = set()             # segmentnummers waarvoor al vrijgave is gegeven
+        self.keerpunten = 0                  # keer van rijrichting gewisseld in deze rit
         self._spoor = []                     # [lat, lon, 1 = werktuig omlaag]
         self._spoor_lock = threading.Lock()
 
         self.is_active = False
         self.thread = None
-        self.state = "IDLE"                  # IDLE | AANLOOP | RIJDEN | WACHT_OP_GNSS | WACHT_OP_VRIJGAVE | KLAAR | FOUT
+        self.state = "IDLE"                  # IDLE | AANLOOP | RIJDEN | KEREN | WACHT_OP_GNSS | WACHT_OP_VRIJGAVE | KLAAR | FOUT
         self.status_message = "Geen missie"
 
     # ------------------------------------------------------------------
@@ -375,6 +402,11 @@ class MissieVolger:
             if v is None:
                 return "geen voortgang van deze missie om te hervatten"
             s_start = max(0.0, min(float(v["s_m"]), self.pad.lengte) - self.hervat_terug_m)
+            # Midden in een manoeuvre met achteruit: opnieuw beginnen op de rand ervoor (vooruit)
+            k = self.pad.segment_op(s_start)
+            begin = self.pad.manoeuvre_begin(k)
+            if begin != k or self.pad.segmenten[k]["richting"] < 0:
+                s_start = max(self.pad.segmenten[begin]["s0"], self.pad.segmenten[begin]["s1"] - self.hervat_terug_m)
 
         pos = self.gps.get_current_position()
         if pos.get("fix", 0) == 0 or (pos.get("lat", 0.0) == 0.0 and pos.get("lon", 0.0) == 0.0):
@@ -405,6 +437,7 @@ class MissieVolger:
         self.afwijking = 0.0
         self.werktuig_omlaag = False
         self.vrijgegeven = set()
+        self.keerpunten = 0
         with self._spoor_lock:
             self._spoor = []
         self.missie_nr += 1
@@ -457,6 +490,10 @@ class MissieVolger:
             if self.drive_logger:
                 self.drive_logger.stop_log()
 
+    def vehicle_snelheid(self):
+        """Snelheid die de VehicleController nu uitstuurt (m/s, met teken), 0 als hij die niet kent."""
+        return float(getattr(self.vehicle, "_speed", 0.0) or 0.0)
+
     def _snelheid(self, seg):
         """Snelheid nu: die van het segment, op tijd afgeremd voor wat er komt."""
         pad = self.pad
@@ -468,9 +505,17 @@ class MissieVolger:
             afstand = volgend["s0"] - self.s
             if afstand > 15.0:
                 break
+            if volgend["richting"] != seg["richting"]:
+                break                       # het keerpunt ervoor regelt de snelheid al (zie hieronder)
             doel = 0.0 if (volgend["bevestigen"] and k not in self.vrijgegeven) else volgend["kmh"] / 3.6
             v = min(v, math.sqrt(doel * doel + 2.0 * self.rem_mps2 * max(0.0, afstand)))
             k += 1
+        # Naar stilstand op een keerpunt (wissel vooruit/achteruit): hij moet er
+        # stilstaan, dus remmen naar het keerpunt min de marge en het laatste
+        # stukje kruipen.
+        if pad.keert_na(seg["nr"]):
+            rest = seg["s1"] - self.keer_marge_m - self.s
+            v = min(v, max(self.kruip_kmh / 3.6, math.sqrt(2.0 * self.rem_mps2 * max(0.0, rest))))
         # Naar stilstand aan het eind van het pad.
         v = min(v, math.sqrt(2.0 * self.rem_mps2 * max(0.05, pad.lengte - self.s)))
         kmh = v * 3.6
@@ -504,9 +549,14 @@ class MissieVolger:
             x, y = pad.frame.xy(pos.get("lat", 0.0), pos.get("lon", 0.0))
             heading = pos.get("heading", 0.0)
 
-            # 1. Waar zijn we op het pad?
+            # 1. Waar zijn we op het pad? Bij een keerpunt loopt het pad over
+            #    zichzelf terug: dan niet voorbij het keerpunt zoeken, en niet
+            #    terug in het segment van de andere rijrichting.
             if self.opgepakt:
-                s_nu, afwijking, koers, i = pad.projecteer(x, y, self.s, 1.0, 6.0)
+                sg_nu = pad.segmenten[self.segment]
+                terug = min(1.0, max(0.0, self.s - sg_nu["s0"])) if pad.keert_voor(sg_nu["nr"]) else 1.0
+                vooruit = min(6.0, max(0.0, sg_nu["s1"] - self.s)) if pad.keert_na(sg_nu["nr"]) else 6.0
+                s_nu, afwijking, koers, i = pad.projecteer(x, y, self.s, terug, vooruit)
                 self.s = max(self.s, s_nu)
             else:
                 s_nu, afwijking, koers, i = pad.projecteer(x, y, self.s, 0.0, 6.0)
@@ -514,8 +564,19 @@ class MissieVolger:
                     self.opgepakt = True
                     self.s = max(self.s, s_nu)
             self.afwijking = afwijking
+            # Keerpunt: stilstaan, dan pas het segment van de andere richting in.
+            sg_nu = pad.segmenten[self.segment]
+            if self.opgepakt and pad.keert_na(sg_nu["nr"]) and self.s >= sg_nu["s1"] - self.keer_marge_m:
+                if abs(pos.get("speed_kmh", 0.0)) > self.keer_stil_kmh or abs(self.vehicle_snelheid()) > 0.01:
+                    self.state, self.status_message = "KEREN", f"Keerpunt in '{sg_nu['label']}': stilstaan"
+                    self.werktuig_omlaag = False
+                    self.vehicle.drive(0.0, 0.0)
+                    continue
+                self.s = sg_nu["s1"] + 1e-3
+                self.keerpunten += 1
             self.segment = pad.segment_op(self.s, self.segment)
             seg = pad.segmenten[self.segment]
+            achteruit = seg["richting"] < 0
 
             # 2. Klaar?
             if self.opgepakt and self.s >= pad.lengte - self.eind_marge_m:
@@ -564,16 +625,33 @@ class MissieVolger:
             # 6. Sturen.
             v_kmh = pos.get("speed_kmh", 0.0)
             rest_baan = seg["s1"] - self.s
-            recht = (self.opgepakt and seg["type"] == "baan" and seg["s1"] - seg["s0"] >= self.min_baan_m
+            recht = (self.opgepakt and not achteruit and seg["type"] == "baan" and seg["s1"] - seg["s0"] >= self.min_baan_m
                      and rest_baan > self.baan_uitloop_m and pad.iseg[i + 1] == seg["nr"])
             if recht:
                 stuur = self.regelaar.stuur(
                     heading, koers, afwijking, v_kmh, pos.get("draaisnelheid_dps", 0.0), self.lookahead_baan_m,
                     lijn_id=(self.missie_nr, seg["nr"]), dt=dt, leer_id=(self.missie_nr, round(koers / 5.0)))
                 regelaar = self.regelaar.soort
+            elif achteruit and self.opgepakt:
+                # Achteruit: pure pursuit voor een robot die met zijn achterkant
+                # vooruit rijdt (koers + 180). Het voorwiel stuurt dan
+                # gespiegeld, dus de stuurhoek om. Niet voorbij het keerpunt
+                # mikken: daar loopt het pad terug.
+                s_doel = self.s + self.lookahead_m
+                if pad.keert_na(seg["nr"]):
+                    s_doel = min(s_doel, seg["s1"])
+                tx, ty = pad.punt(s_doel)
+                afstand = max(0.3, math.hypot(tx - x, ty - y))
+                peil = math.degrees(math.atan2(tx - x, ty - y)) % 360.0
+                stuur = -self.regelaar.pure_pursuit(peil, (heading + 180.0) % 360.0, afstand)
+                koers = (peil + 180.0) % 360.0
+                regelaar = "pad_achteruit"
             else:
-                tx, ty = pad.punt(self.s + self.lookahead_m)
-                afstand = math.hypot(tx - x, ty - y)
+                s_doel = self.s + self.lookahead_m
+                if self.opgepakt and pad.keert_na(seg["nr"]):
+                    s_doel = min(s_doel, seg["s1"])
+                tx, ty = pad.punt(s_doel)
+                afstand = max(0.3, math.hypot(tx - x, ty - y))
                 peil = math.degrees(math.atan2(tx - x, ty - y)) % 360.0
                 stuur = self.regelaar.pure_pursuit(peil, heading, afstand)
                 koers = peil
@@ -581,7 +659,10 @@ class MissieVolger:
 
             self.state = "RIJDEN" if self.opgepakt else "AANLOOP"
             self.werktuig_omlaag = self.opgepakt and seg["omlaag"]
-            self.vehicle.drive(snelheid, stuur, timeout_s=self.vehicle.nav_timeout_s)
+            if achteruit and self.opgepakt:
+                self.vehicle.drive(-snelheid, stuur, allow_reverse=True, timeout_s=self.vehicle.nav_timeout_s)
+            else:
+                self.vehicle.drive(snelheid, stuur, timeout_s=self.vehicle.nav_timeout_s)
             if self.opgepakt:
                 self.status_message = (
                     f"{seg['label']} ({self.segment + 1}/{len(pad.segmenten)}): {self.s:.0f} van {pad.lengte:.0f} m, "
@@ -637,6 +718,7 @@ class MissieVolger:
                 "segment": seg["nr"], "segmenten": len(pad.segmenten),
                 "segment_label": seg["label"], "segment_type": seg["type"],
                 "segment_kmh": seg["kmh"],
+                "achteruit": seg["richting"] < 0, "keerpunten": self.keerpunten,
                 "afwijking_m": round(self.afwijking, 3), "opgepakt": self.opgepakt,
                 "resterend_min": round(rest_s / 60.0, 1),
             })

@@ -27,7 +27,7 @@
     const SOORT_TEKST = { water: 'sloot + slootzone', weg: 'weg', dijk: 'dijk', gebouw: 'gebouw',
         verboden: 'verboden gebied', nest: 'nest', hek: 'hek', gat: 'gat in het veld' };
     const TYPE_KLEUR = { rondje: '#ffffff', baan: '#ffffff', bocht: '#FF9100', overgang: '#FF9100',
-        transport: '#b388ff', doorgang: '#00e676', aanrijden: '#b388ff' };
+        keren: '#FF9100', achteruit: '#FF4081', transport: '#b388ff', doorgang: '#00e676', aanrijden: '#b388ff' };
 
     let kaartDiv;
     let kaart = null;
@@ -332,6 +332,7 @@
         if (status === 'afgekeurd') return { pane: 'missie', color: '#ff1744', weight: 4, opacity: 1, dashArray: null };
         if (status === 'nu') return { pane: 'missie', color: '#00E5FF', weight: 5, opacity: 1, dashArray: null };
         if (status === 'klaar') return { pane: 'missie', color: kleur, weight: 2, opacity: 0.3, dashArray: null };
+        if (type === 'achteruit') return { pane: 'missie', color: kleur, weight: 2.5, opacity: 0.95, dashArray: '3 4' };
         return { pane: 'missie', color: kleur, weight: 2, opacity: 0.95, dashArray: omlaag ? null : '6 6' };
     }
 
@@ -469,7 +470,7 @@
         geplaatst = true;
     }
 
-    const statusKleur = { RIJDEN: 'groen', AANLOOP: 'blauw', KLAAR: 'groen', FOUT: 'rood',
+    const statusKleur = { RIJDEN: 'groen', AANLOOP: 'blauw', KEREN: 'blauw', KLAAR: 'groen', FOUT: 'rood',
         WACHT_OP_GNSS: 'oranje', WACHT_OP_VRIJGAVE: 'oranje' };
     const tijd = (min) => (min == null ? '–' : min >= 60 ? `${Math.floor(min / 60)} u ${Math.round(min % 60)} min` : `${Math.round(min)} min`);
 </script>
@@ -503,7 +504,7 @@
             <div class="klein stand">
                 {fmt(m.s_m, 0)} van {fmt(m.totaal_m, 0)} m ({fmt(m.procent, 0)}%) · stuk {m.segment + 1}/{m.segmenten}: <b>{m.segment_label}</b>
                 · nog {tijd(m.resterend_min)}
-                {#if rijdt} · afwijking {fmt(m.afwijking_m * 100, 0)} cm · werktuig <b>{m.werktuig_omlaag ? 'OMLAAG' : 'omhoog'}</b>{/if}
+                {#if rijdt} · afwijking {fmt(m.afwijking_m * 100, 0)} cm · werktuig <b>{m.werktuig_omlaag ? 'OMLAAG' : 'omhoog'}</b>{#if m.achteruit} · <b>ACHTERUIT</b>{/if}{/if}
             </div>
             <div class="melding {m.state === 'FOUT' ? 'rood' : m.state?.startsWith('WACHT') ? 'oranje' : ''}">{m.bericht}</div>
         {/if}
@@ -540,6 +541,7 @@
                     {#if info.lengte_m} · {fmt(info.lengte_m / 1000, 2)} km{/if}
                     {#if info.tijd_min} · {tijd(info.tijd_min)}{/if}
                     {#if info.werkbreedte_m} · werkbreedte {info.werkbreedte_m} m{/if}
+                    {#if info.achteruit} · {info.achteruit}× achteruit (hoek steken){/if}
                     {#if info.gemaakt} · gemaakt {info.gemaakt.replace('T', ' ')}{/if}
                     {#if !info.geofence} · zonder eigen geofence{/if}
                 </div>

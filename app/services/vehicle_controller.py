@@ -121,7 +121,8 @@ class VehicleController:
 
         speed_kmh is de snelheid van het midden van de achteras. Negatief is
         achteruit en wordt alleen uitgevoerd met allow_reverse=True: handmatig
-        rijden mag achteruit, de navigators rijden uitsluitend vooruit.
+        rijden mag achteruit, en de missievolger in segmenten met richting
+        achteruit (hoek steken); de andere navigators rijden alleen vooruit.
 
         timeout_s maakt er een dodemansknop van: komt er binnen die tijd geen
         nieuw commando, dan remt hij af tot stilstand. De handbediening geeft
