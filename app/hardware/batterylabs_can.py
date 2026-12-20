@@ -395,6 +395,7 @@ class BatteryGuard:
         "warn_soc_pct": 10,         # lading: melden, terug naar de laadplek
         "low_voltage_margin_v": 1.5,  # binnen zoveel van de minimumspanning: rustiger
         "recover_per_s": 0.1,       # zo snel mag de snelheid weer omhoog
+        "charger_stop_s": 10.0,     # zo lang laden bij stilstand = lader aangesloten
     }
 
     def __init__(self, pack, config=None):
@@ -411,9 +412,16 @@ class BatteryGuard:
         self._over_since = None
         self._stop_until = 0.0
         self._stop_reason_hold = None
+        self._charge_still_since = None
         self._last = None
 
-    def update(self, now=None):
+    def update(self, now=None, moving=False):
+        """
+        moving: rolt de robot nu (gevraagde of gemeten snelheid niet 0). Laden
+        tijdens het rijden is terugwinnen (bergaf, afremmen), geen lader: dan
+        niet stoppen. Pas laden bij stilstand, langer dan charger_stop_s, telt
+        als lader aangesloten.
+        """
         now = time.monotonic() if now is None else now
         dt = 0.0 if self._last is None else min(now - self._last, 1.0)
         self._last = now
@@ -426,6 +434,15 @@ class BatteryGuard:
             limit = p.max_discharge_a if p.max_discharge_a else DISCHARGE_CONT_A
             ratio = None if amps is None or limit <= 0 else amps / limit
 
+            # Laden: bij stilstand een lader, tijdens het rijden terugwinnen
+            charging = bool(p.charger) or p.state == 50
+            if charging and not moving:
+                self._charge_still_since = self._charge_still_since or now
+            else:
+                self._charge_still_since = None
+            charger_connected = (self._charge_still_since is not None
+                                 and now - self._charge_still_since >= c["charger_stop_s"])
+
             # --- Stoppen ------------------------------------------------
             if p.state == 70:
                 stop = "accu meldt Error"
@@ -433,7 +450,7 @@ class BatteryGuard:
                 stop = "accu is Disengaged (veiligheidsgrens bereikt)"
             elif p.state == 10:
                 stop = "accu staat op Standby: geen spanning"
-            elif p.charger or p.state == 50:
+            elif charger_connected:
                 stop = "lader aangesloten"
             elif p.max_discharge_a is not None and p.max_discharge_a < c["min_allowed_a"]:
                 stop = f"accu staat maar {p.max_discharge_a:.0f} A toe"
@@ -470,10 +487,14 @@ class BatteryGuard:
             # --- Melden -------------------------------------------------
             if p.soc is not None and c["derate_soc_pct"] < p.soc <= c["warn_soc_pct"]:
                 warnings.append(f"accu bijna leeg ({p.soc} %): terug naar de laadplek")
+            if (moving and amps is not None and amps < 0 and p.max_charge_a
+                    and -amps > p.max_charge_a):
+                warnings.append(f"terugwinnen {-amps:.0f} A, de accu laat maar {p.max_charge_a:.0f} A laden")
             if (p.max_discharge_a is not None and c["min_allowed_a"] <= p.max_discharge_a < c["low_allowed_a"]):
                 warnings.append(f"accu beperkt de stroom tot {p.max_discharge_a:.0f} A (kou, warmte of lading)")
         else:
             self._over_since = None
+            self._charge_still_since = None
 
         if not self.enabled:
             stop, factor, reason = None, 1.0, None

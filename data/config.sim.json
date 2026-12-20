@@ -34,7 +34,7 @@
     "can_sdo_poll": true,
     "_comment_reserve": "De resttijd op het dashboard rekent tot deze lading, niet tot 0 %.",
     "reserve_pct": 10,
-    "_comment_protection": "Accubewaking (alleen als de BatteryLabs-accu over CAN praat). Melden vanaf warn_current_pct van de stroom die de accu nu toestaat (38F), rustiger rijden vanaf derate_current_pct tot min_factor van de topsnelheid, stoppen na over_limit_stop_s boven 100 %. Stoppen ook bij Error, Disengaged, Standby, lader aangesloten, minder dan min_allowed_a toegestaan of lading onder stop_soc_pct. enabled false = alleen melden.",
+    "_comment_protection": "Accubewaking (alleen als de BatteryLabs-accu over CAN praat). Melden vanaf warn_current_pct van de stroom die de accu nu toestaat (38F), rustiger rijden vanaf derate_current_pct tot min_factor van de topsnelheid, stoppen na over_limit_stop_s boven 100 %. Stoppen ook bij Error, Disengaged, Standby, lader aangesloten (laden bij stilstand langer dan charger_stop_s; laden tijdens het rijden is terugwinnen bergaf en stopt niet), minder dan min_allowed_a toegestaan of lading onder stop_soc_pct. enabled false = alleen melden.",
     "protection": {
       "enabled": true,
       "warn_current_pct": 65,

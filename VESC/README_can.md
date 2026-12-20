@@ -109,7 +109,7 @@ The master is node 15, further batteries 16, 17, …
 |---|---|---|
 | warn | current above 65% of what the battery allows now (`0x38F`), SOC ≤ 10%, battery allows less than 30 A, temperature near the limits, battery stops sending | orange bar on every tab, event in the drive log; drives normally |
 | slow down | current above 80% of the allowed current (down to 40% of top speed at 100%), SOC ≤ 5%, voltage within 1.5 V of the minimum | lower top speed; recovers 10% per second |
-| stop | Error, Disengaged, Standby, charger connected, battery allows less than 15 A, SOC ≤ 3%, current over 100% for more than 5 s (held for 10 s) | drive fault: stands still, missions end, red bar |
+| stop | Error, Disengaged, Standby, charger connected (charging while standing still for more than 10 s; charging while rolling is regen downhill and does not stop), battery allows less than 15 A, SOC ≤ 3%, current over 100% for more than 5 s (held for 10 s) | drive fault: stands still, missions end, red bar |
 
 When the battery does not talk on CAN, the guard does nothing and the robot drives as before. `"enabled": false` keeps the warnings but never slows down or stops.
 

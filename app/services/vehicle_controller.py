@@ -28,6 +28,9 @@ class VehicleController:
         min_erpm draait een wiel niet en boven max_erpm mag het niet. De bocht
         blijft gelijk, de snelheid past zich aan.
     """
+    # Gemeten eRPM vanaf waar een wiel 'rolt' (rijden begint bij min_erpm, 900)
+    ERPM_ROLT = 200
+
     def __init__(self, config):
         self.logger = logging.getLogger(__name__)
 
@@ -304,7 +307,12 @@ class VehicleController:
         target, angle, deadline = snapshot
         diag = self._diag = {"Doel_kmh": target * 3.6, "Doel_hoek_deg": angle, "Bron": self._bron,
                              "ERPM_Berekend_L": 0, "ERPM_Berekend_R": 0}
-        guard = motors.guard.update()
+        # Rolt hij? Dan is laden terugwinnen (bergaf), geen lader. Alleen de
+        # echte snelheid telt, niet het doel: met de lader eraan mag een nieuw
+        # rijcommando de stop niet opheffen.
+        rolt = self._speed != 0.0 or any(
+            abs(w.node.erpm) >= self.ERPM_ROLT for w in (motors.left, motors.right))
+        guard = motors.guard.update(moving=rolt)
         diag["Accu_factor"] = round(guard.factor, 2)
 
         # Geblokkeerd (verbinding weg, VESC-fout, vastgelopen wiel, stuur
