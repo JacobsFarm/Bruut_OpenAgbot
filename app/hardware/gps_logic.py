@@ -190,31 +190,62 @@ class GpsSystem:
         self._schrijf_lock = threading.Lock()   # NTRIP en DAHEADING schrijven allebei naar de poort
 
         self._running = False
+        self._verbinding_nr = 0          # telt elke keer dat de poort (opnieuw) opengaat
+        self._poort_fout = None
         self.connect()
 
     # ------------------------------------------------------------------ #
     #  Verbinding
     # ------------------------------------------------------------------ #
+    HERVERBIND_S = 2.0
+
     def connect(self):
+        self._running = True
+        self._open_poort()
+        threading.Thread(target=self._lees_stroom, daemon=True).start()
+        threading.Thread(target=self._start_ntrip, daemon=True).start()
+        if self.daheading_aan:
+            threading.Thread(target=self._daheading_bewaken, daemon=True).start()
+
+    def _open_poort(self):
+        """
+        Opent de poort; True als dat lukt. Zit de ontvanger er (nog) niet in,
+        of schoot de stekker los, dan probeert _lees_stroom het elke
+        HERVERBIND_S opnieuw: de app hoeft er niet voor herstart te worden.
+        """
         try:
             # serial_for_url: een gewone poort (/dev/..., COM4) werkt zoals altijd;
             # 'socket://127.0.0.1:5101' verbindt met de GNSS-emulator van sim_world.
             self.ser = serial.serial_for_url(self.gps_port, self.gps_baudrate, timeout=1)
-            print(f"[GNSS] ZED-X20D verbonden op {self.gps_port} @ {self.gps_baudrate}")
-
-            self._running = True
-            threading.Thread(target=self._lees_stroom, daemon=True).start()
-            threading.Thread(target=self._start_ntrip, daemon=True).start()
-            if self.daheading_aan:
-                threading.Thread(target=self._daheading_bewaken, daemon=True).start()
         except Exception as e:
-            print(f"[GNSS ERROR] Kan niet verbinden: {e}")
             self.ser = None
+            if str(e) != self._poort_fout:      # één keer melden, niet bij elke poging
+                self._poort_fout = str(e)
+                print(f"[GNSS ERROR] Kan niet verbinden (blijft proberen): {e}")
+            return False
+        self._poort_fout = None
+        self._buf.clear()
+        self._verbinding_nr += 1
+        print(f"[GNSS] ZED-X20D verbonden op {self.gps_port} @ {self.gps_baudrate}")
+        return True
+
+    def _verbroken(self, reden):
+        ser, self.ser = self.ser, None
+        print(f"[GNSS ERROR] Verbinding met de ontvanger weg: {reden}")
+        if ser is not None:
+            try:
+                ser.close()
+            except Exception:
+                pass
 
     def _schrijf(self, data):
         with self._schrijf_lock:
-            if self.ser and self.ser.is_open:
-                self.ser.write(data)
+            ser = self.ser
+            if ser and ser.is_open:
+                try:
+                    ser.write(data)
+                except OSError:
+                    pass                 # poort weg: _lees_stroom merkt het en verbindt opnieuw
 
     def close(self):
         self._running = False
@@ -275,7 +306,7 @@ class GpsSystem:
         zonder geldige koers (dan weten we niet welke kant 'vooruit' is).
         """
         with self._lock:
-            heading, _, geldig, _, extra, _, _, _, _ = self._momentopname(time.time())
+            heading, _, geldig, _, extra, _, _, _, _ = self._momentopname(time.perf_counter())
             if not geldig or self.antenne_positie["fix"] == 0:
                 return None
             pos = self._verplaats(self.antenne_positie, heading, vooruit_m + extra, rechts_m)
@@ -284,7 +315,7 @@ class GpsSystem:
     def get_current_position(self):
         """Alles wat de navigators nodig hebben, in één momentopname."""
         with self._lock:
-            nu = time.time()
+            nu = time.perf_counter()
             (heading, bron, geldig, pos_leeftijd, vooruit_extra, voorspeld_s,
              pitch, pitch_corr, draai) = self._momentopname(nu)
             pos = self._naar_regelpunt(self.antenne_positie, heading, geldig, vooruit_extra)
@@ -391,12 +422,12 @@ class GpsSystem:
                 "heading_geldig": self.heading_geldig,
                 "heading_overbruggingen": self.heading_overbruggingen,
                 "checksum_fouten": self._checksum_fouten,
-                "data_leeftijd_s": round(time.time() - self._laatste_nmea_tijd, 2)
+                "data_leeftijd_s": round(time.perf_counter() - self._laatste_nmea_tijd, 2)
                 if self._laatste_nmea_tijd else None,
                 "ntrip_status": self.ntrip_status["status"],
                 "ntrip_fout": self.ntrip_status["fout"],
                 "ntrip_kb": round(self.ntrip_status["bytes"] / 1024, 1),
-                "ntrip_leeftijd_s": round(time.time() - self.ntrip_status["laatste_data"], 1)
+                "ntrip_leeftijd_s": round(time.perf_counter() - self.ntrip_status["laatste_data"], 1)
                 if self.ntrip_status["laatste_data"] else None,
                 "daheading_hz": self._frequentie(self._dah_tijden),
                 "daheading_config": self.dah_config,
@@ -415,11 +446,22 @@ class GpsSystem:
         komen binaire UBX-berichten (NAV-DAHEADING, ACK/NAK); die hebben geen
         regeleinde, dus we lezen bytes en knippen zelf.
         """
-        while self._running and self.ser and self.ser.is_open:
+        while self._running:
+            ser = self.ser
+            if ser is None or not ser.is_open:
+                if not self._open_poort():
+                    time.sleep(self.HERVERBIND_S)
+                continue
             try:
-                data = self.ser.read(self.ser.in_waiting or 1)
-                if not data:
-                    continue
+                data = ser.read(ser.in_waiting or 1)
+            except Exception as e:       # stekker los, ontvanger uit
+                if self._running:
+                    self._verbroken(e)
+                    time.sleep(0.2)
+                continue
+            if not data:
+                continue
+            try:
                 self._buf += data
                 for pakket in self._pakketten():
                     if pakket[0] == "NMEA":
@@ -475,7 +517,7 @@ class GpsSystem:
                 self._checksum_fouten += 1
             return
 
-        self._laatste_nmea_tijd = time.time()
+        self._laatste_nmea_tijd = time.perf_counter()
         soort = zin[3:6] if len(zin) > 6 else ""
 
         if soort == "GGA":
@@ -530,7 +572,7 @@ class GpsSystem:
         noord, oost, omlaag, lengte, heading = struct.unpack_from("<iiiii", p, 8)
         acc_heading = struct.unpack_from("<I", p, 48)[0]
         vlaggen = struct.unpack_from("<I", p, 56)[0]
-        nu = time.time()
+        nu = time.perf_counter()
         with self._lock:
             self._dah_tijden.append(nu)
             if not vlaggen & 0x04:           # relPosValid: zonder dit zijn de getallen leeg
@@ -569,33 +611,34 @@ class GpsSystem:
 
     def _daheading_bewaken(self):
         """
-        Zet NAV-DAHEADING aan op USB en UART1 (alleen RAM), en meldt per poort
-        of de ontvanger dat accepteert. Komt er daarna niets binnen, dan
+        Zet NAV-DAHEADING aan na elke (her)verbinding: de instelling staat
+        alleen in het RAM van de ontvanger. Komt er daarna niets binnen, dan
         vragen we er elke seconde om (een poll verandert geen config).
         """
+        ingesteld = 0
+        while self._running:
+            if self._verbinding_nr != ingesteld:
+                ingesteld = self._verbinding_nr
+                self._daheading_aanzetten()
+            time.sleep(1.0)
+            with self._lock:
+                stil = not self._dah_tijden or time.perf_counter() - self._dah_tijden[-1] > 2.0
+            if stil:
+                self._schrijf(self._ubx_frame(*self.UBX_NAV_DAHEADING))
+
+    def _daheading_aanzetten(self):
+        """Op USB en UART1, met per poort of de ontvanger het accepteert."""
         uitslag = []
         for poort, sleutel in self.DAH_UITVOER.items():
             self._acks.pop(self.UBX_CFG_VALSET, None)
             payload = bytes((0, 0x01, 0, 0)) + struct.pack("<IB", sleutel, 1)   # versie 0, laag RAM
             self._schrijf(self._ubx_frame(*self.UBX_CFG_VALSET, payload))
-            eind = time.time() + 1.5
-            while time.time() < eind and self.UBX_CFG_VALSET not in self._acks:
+            eind = time.perf_counter() + 1.5
+            while time.perf_counter() < eind and self.UBX_CFG_VALSET not in self._acks:
                 time.sleep(0.05)
             uitslag.append(f"{poort}: {self._acks.get(self.UBX_CFG_VALSET, 'geen antwoord')}")
         self.dah_config = ", ".join(uitslag)
         print(f"[GNSS] NAV-DAHEADING aanzetten (RAM): {self.dah_config}")
-
-        while self._running:
-            time.sleep(1.0)
-            if time.time() - self.dah_tijd > 2.0 and not self._dah_tijden_recent():
-                try:
-                    self._schrijf(self._ubx_frame(*self.UBX_NAV_DAHEADING))
-                except Exception:
-                    pass
-
-    def _dah_tijden_recent(self):
-        with self._lock:
-            return bool(self._dah_tijden) and time.time() - self._dah_tijden[-1] < 2.0
 
     @staticmethod
     def _checksum_ok(zin):
@@ -639,7 +682,7 @@ class GpsSystem:
                 }
                 self.correctie_leeftijd_s = float(leeftijd) if leeftijd else None
                 self.laatste_gga_zin = zin
-                self.gga_tijd = time.time()
+                self.gga_tijd = time.perf_counter()
                 self._gga_tijden.append(self.gga_tijd)
                 self._brug_bijwerken(self.gga_tijd)
                 self._epoch_deel("GGA")
@@ -676,7 +719,7 @@ class GpsSystem:
                 return
 
             with self._lock:
-                nu = time.time()
+                nu = time.perf_counter()
                 koers = (koers + self.heading_offset_deg) % 360.0
                 self._update_draaisnelheid(nu, koers)
                 self.current_heading = koers
@@ -716,7 +759,7 @@ class GpsSystem:
         vooruit; meer dan 120 graden ernaast is achteruit. Daartussen (dwars
         wegglijden) en bij stilstand weten we het niet.
         """
-        vers = self.heading_geldig and (time.time() - self.heading_tijd) <= self.heading_timeout_s
+        vers = self.heading_geldig and (time.perf_counter() - self.heading_tijd) <= self.heading_timeout_s
         if self.current_speed_kmh < 0.5 or not vers:
             if self.current_speed_kmh < 0.5:
                 self.rijrichting = 0
@@ -739,7 +782,7 @@ class GpsSystem:
                     self.current_speed_kmh = float(d[7])
                     if d[1]:
                         self.course_over_ground = float(d[1])
-                    self._laatste_vtg_tijd = self._snelheid_tijd = time.time()
+                    self._laatste_vtg_tijd = self._snelheid_tijd = time.perf_counter()
                     self._update_rijrichting()
         except Exception:
             pass
@@ -754,9 +797,9 @@ class GpsSystem:
             d = zin.split(",")
             if len(d) >= 8 and d[2] == "A" and d[7]:
                 with self._lock:
-                    if (time.time() - self._laatste_vtg_tijd) > 2.0:
+                    if (time.perf_counter() - self._laatste_vtg_tijd) > 2.0:
                         self.current_speed_kmh = float(d[7]) * 1.852
-                        self._snelheid_tijd = time.time()
+                        self._snelheid_tijd = time.perf_counter()
                         if len(d) >= 9 and d[8]:
                             self.course_over_ground = float(d[8])
                         self._update_rijrichting()
@@ -937,11 +980,11 @@ class GpsSystem:
                 self.ntrip_status.update(status="verbonden", fout=None)
                 sock.settimeout(1.0)
                 laatste_gga = 0.0
-                laatste_data = time.time()
+                laatste_data = time.perf_counter()
 
                 while self._running:
                     if data:
-                        laatste_data = time.time()
+                        laatste_data = time.perf_counter()
                         self.ntrip_status["bytes"] += len(data)
                         self.ntrip_status["laatste_data"] = laatste_data
                         self._schrijf(data)
@@ -950,7 +993,7 @@ class GpsSystem:
                     # basis op basis van onze eigen positie en sturen pas
                     # data na de eerste GGA. Zodra er een fix is gaat hij
                     # dus meteen weg, daarna elke gga_interval_s.
-                    nu = time.time()
+                    nu = time.perf_counter()
                     if self.ntrip_gga_interval_s > 0 and (nu - laatste_gga) >= self.ntrip_gga_interval_s:
                         with self._lock:
                             gga = self.laatste_gga_zin

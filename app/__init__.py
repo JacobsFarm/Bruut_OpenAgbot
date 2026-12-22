@@ -23,7 +23,7 @@ if not os.path.exists(config_path):
     print(f"⚠️ Geen data/config.json gevonden, val terug op {config_path}")
 
 print(f"⚙️  Configuratie geladen uit: {config_path}")
-with open(config_path, 'r') as f:
+with open(config_path, 'r', encoding='utf-8') as f:
     config = json.load(f)
 
 gps_system = GpsSystem(config)

@@ -35,7 +35,7 @@ injection and scouting, driven autonomously along AB lines and whole-field missi
 | Steering | Two steered front wheels with NEMA34 steppers, Ackermann angles, driven by an Arduino over serial |
 | Drive | Two rear hub motors on two VESCs over CAN, with an exact electronic differential in corners |
 | Computer | NVIDIA Jetson running the Python backend (FastAPI) and the Svelte web interface |
-| Navigation | Stanley controller on AB lines with headland turns, mission follower for whole-field missions, pure pursuit for waypoint routes |
+| Navigation | Stanley controller on AB lines with headland turns, mission follower (curvature feedforward, also in reverse) for whole-field missions, pure pursuit for waypoint routes |
 | Safety | Physical e-stop, dead-man switch on manual driving and on the navigators, geofence that stops the robot at ditches and no-go zones, ride logs of every run |
 | Vision (optional) | YOLO models (Ultralytics / TensorRT) for detecting weeds, diseases and bird nests |
 
@@ -54,7 +54,7 @@ the tabs move to a rail on the left.
 | Tab | What you do there |
 | --- | --- |
 | **Status** | Speed (GPS and wheels), battery and consumption, GNSS fix and heading, CAN and steering health |
-| **Rijden** | Drive by hand with a virtual joystick (or arrow keys / WASD). Release = stop: it brakes within 1.5 s if the connection drops |
+| **Rijden** | Drive by hand with a virtual joystick (or arrow keys / WASD). Release = stop: it brakes within 1.5 s if the connection drops. After STOP you have to let go first before it drives again |
 | **AB-lijn** | Pick a field and start an AB-line mission; live map with planned, current and driven swaths and headland turns |
 | **Missie** | Run a whole-field mission from the simulator's planner: progress, deviation, implement up/down, stop and resume |
 | **Meer** | Record and drive waypoint routes, camera, steering calibration, display settings |

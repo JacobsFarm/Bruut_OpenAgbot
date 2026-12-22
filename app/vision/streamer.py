@@ -269,8 +269,10 @@ class VisionStreamer:
                     continue
             else:
                 with self.lock:
-                    if self.latest_frame is not None:
-                        frame_to_process = self.latest_frame.copy()
+                    # Elk beeld een keer: is de rekenaar sneller dan de
+                    # camera, dan telde hetzelfde beeld anders dubbel (en
+                    # rekende de GPU voor niets).
+                    frame_to_process, self.latest_frame = self.latest_frame, None
 
             if frame_to_process is not None:
                 frame_hoogte, frame_breedte = frame_to_process.shape[:2]
@@ -326,14 +328,19 @@ class VisionStreamer:
                 with self.lock:
                     self.latest_annotated_frame = annotated_frame
             else:
-                time.sleep(0.05)
+                time.sleep(0.01)
 
     def get_mjpeg_stream(self):
+        verzonden, moment = None, 0.0
         while self.running:
             with self.lock:
                 frame = self.latest_annotated_frame
                 
-            if frame is not None:
+            # Alleen een nieuw beeld coderen en versturen; staat de camera
+            # stil, dan eens per seconde hetzelfde (houdt de verbinding open).
+            nu = time.monotonic()
+            if frame is not None and (frame is not verzonden or nu - moment >= 1.0):
+                verzonden, moment = frame, nu
                 ret, buffer = cv2.imencode('.jpg', frame)
                 if ret:
                     yield (b'--frame\r\n'

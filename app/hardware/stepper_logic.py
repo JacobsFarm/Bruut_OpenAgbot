@@ -123,16 +123,11 @@ class StepperSteering:
         self._transaction(f"M:{self.max_angle:.2f}")
 
         if self.min_step_delay_us:
-            parts = [str(int(self.min_step_delay_us))]
-            if self.start_step_delay_us:
-                parts.append(str(int(self.start_step_delay_us)))
-                if self.ramp_steps is not None:
-                    parts.append(str(int(self.ramp_steps)))
-            self._transaction("V:" + ",".join(parts))
+            self.set_speed(self.min_step_delay_us, self.start_step_delay_us or None, self.ramp_steps)
 
     def _read_reply(self, deadline):
         """Lees regels tot er een geldig antwoord komt of de deadline verstrijkt."""
-        while time.time() < deadline:
+        while time.perf_counter() < deadline:
             try:
                 raw = self.serial_conn.readline()
             except Exception as e:
@@ -168,7 +163,7 @@ class StepperSteering:
                 self._mislukt(f"Fout bij verzenden commando '{command}': {e}")
                 return None
 
-            reply = self._read_reply(time.time() + timeout)
+            reply = self._read_reply(time.perf_counter() + timeout)
 
             if reply is None:
                 self._mislukt(f"Geen antwoord van de stuur-Arduino op '{command}'")
@@ -234,7 +229,7 @@ class StepperSteering:
         """Alleen sturen bij een echte verandering, of als levensteken."""
         if self._last_sent is None:
             return True
-        if time.time() - self._last_send_time >= self.resend_interval_sec:
+        if time.perf_counter() - self._last_send_time >= self.resend_interval_sec:
             return True
         return (abs(left - self._last_sent[0]) >= self.min_change_degrees or
                 abs(right - self._last_sent[1]) >= self.min_change_degrees)
@@ -261,7 +256,7 @@ class StepperSteering:
             return
 
         self._last_sent = (left, right)
-        self._last_send_time = time.time()
+        self._last_send_time = time.perf_counter()
 
         if reply.endswith(";CLAMPED"):
             self.logger.warning(

@@ -1,5 +1,8 @@
 import os
 import csv
+import time
+import logging
+import threading
 from datetime import datetime
 
 from app.hardware.motor_logic import LOG_COLUMNS as MOTOR_KOLOMMEN
@@ -34,23 +37,37 @@ def _getal(x):
 
 
 class DriveLogger:
+    """
+    De ritlog: een csv-regel per regelstap (25 per seconde). Het bestand blijft
+    de hele rit open en gaat eens per FLUSH_S naar de schijf: 25 keer per
+    seconde openen en sluiten kost de regellus tijd, op een SD-kaart soms
+    tientallen milliseconden. Bij een stroomstoring mis je hooguit de laatste
+    seconde.
+    """
+    FLUSH_S = 1.0
+
     def __init__(self):
-        self.log_file = None
+        self.log_file = None             # pad van de lopende rit, None = er loopt er geen
         self.log_dir = os.path.join('data', 'logs')
-        
-        if not os.path.exists(self.log_dir):
-            os.makedirs(self.log_dir, exist_ok=True)
+        self.werkbreedte_m = None
+        self._bestand = None
+        self._writer = None
+        self._flush_op = 0.0
+        self._rit_basis = {}
+        self._lock = threading.Lock()    # stop_log() kan van een andere thread komen
+        os.makedirs(self.log_dir, exist_ok=True)
 
     def start_nieuwe_rit(self, navigatie_modus="autonoom", werkbreedte_m=None):
+        self.stop_log()
         self.werkbreedte_m = werkbreedte_m
         self._rit_basis = {}
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.log_file = os.path.join(self.log_dir, f"rit_{navigatie_modus}_{timestamp}.csv")
-        
-        try:
-            with open(self.log_file, mode='w', newline='') as file:
-                writer = csv.writer(file)
-                writer.writerow([
+        pad = os.path.join(self.log_dir, f"rit_{navigatie_modus}_{timestamp}.csv")
+        with self._lock:
+            try:
+                self._bestand = open(pad, mode='w', newline='', encoding='utf-8')
+                self._writer = csv.writer(self._bestand)
+                self._writer.writerow([
                     "Tijdstip", "Modus", "WP_Doel", "Lat", "Lon", "Fix", "HDOP",
                     "Heading_Echt", "Heading_Doel", "Heading_Fout",
                     "Stuurhoek", "Doel_kmh", "Echt_kmh",
@@ -58,25 +75,25 @@ class DriveLogger:
                     "Afwijking_m", "Regelaar", *[k for k, _ in GNSS_KOLOMMEN],
                     *MOTOR_KOLOMMEN, *RIT_KOLOMMEN
                 ])
-        except Exception:
-            self.log_file = None
+                self.log_file = pad
+            except Exception as e:
+                logging.getLogger(__name__).error(f"Ritlog niet geopend, deze rit wordt niet gelogd: {e}")
+                self._sluit()
 
     def log_regel(self, modus="", wp_idx=0, lat=0.0, lon=0.0, fix=0, hdop=99.0,
                   heading_echt=0.0, heading_doel=0.0, heading_fout=0.0,
                   stuurhoek=0.0, doel_kmh=0.0, echt_kmh=0.0,
                   dist_wp=0.0, lookahead=0.0, dt=0.0, motor=None,
                   xte=None, regelaar="", gnss=None):
-        if not self.log_file:
-            return
-
         # Aandrijfdata van de VESC's (VehicleController.log_snapshot()).
         motor = motor or {}
         gnss = gnss or {}
-        try:
-            with open(self.log_file, mode='a', newline='') as file:
-                writer = csv.writer(file)
+        with self._lock:
+            if self._writer is None:
+                return
+            try:
                 tijdstip_nu = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-                writer.writerow([
+                self._writer.writerow([
                     tijdstip_nu, modus, wp_idx, lat, lon, fix, hdop,
                     round(heading_echt, 2) if heading_echt else 0.0, 
                     round(heading_doel, 2) if heading_doel else 0.0, 
@@ -92,14 +109,16 @@ class DriveLogger:
                     *[motor.get(k, "") for k in MOTOR_KOLOMMEN],
                     *self._rit(motor),
                 ])
-        except Exception:
-            pass
+                nu = time.monotonic()
+                if nu >= self._flush_op:
+                    self._flush_op = nu + self.FLUSH_S
+                    self._bestand.flush()
+            except Exception:
+                pass                     # een volle schijf mag het rijden niet stoppen
 
     def _rit(self, motor):
         """De RIT_KOLOMMEN: verschil met de eerste regel van deze rit."""
-        basis = getattr(self, "_rit_basis", None)
-        if basis is None:
-            basis = self._rit_basis = {}
+        basis = self._rit_basis
 
         def sinds(sleutel, waarde):
             if waarde is None:
@@ -117,18 +136,25 @@ class DriveLogger:
             bron = "vesc" if wh is not None else ""
         afstand = sinds("afstand", _getal(motor.get("Afstand_m")))
         per_km = wh / (afstand / 1000.0) if wh is not None and afstand and afstand >= 10.0 else None
-        ha = afstand * self.werkbreedte_m / 10000.0 if afstand is not None and getattr(self, "werkbreedte_m", None) else None
+        ha = afstand * self.werkbreedte_m / 10000.0 if afstand is not None and self.werkbreedte_m else None
         per_ha = wh / ha if wh is not None and ha and ha >= 0.001 else None
         rond = lambda x, n: "" if x is None else round(x, n)
         return [rond(wh, 1), bron, rond(afstand, 1), rond(per_km, 1), rond(ha, 4), rond(per_ha, 0)]
 
     def stop_log(self):
-        if not self.log_file:
-            return
-        try:
-            with open(self.log_file, mode='a', newline='') as file:
-                writer = csv.writer(file)
-                writer.writerow(["---", "EINDE RIT", "---"])
-        except Exception:
-            pass
-        self.log_file = None
+        with self._lock:
+            if self._writer is None:
+                return
+            try:
+                self._writer.writerow(["---", "EINDE RIT", "---"])
+            except Exception:
+                pass
+            self._sluit()
+
+    def _sluit(self):
+        bestand, self._bestand, self._writer, self.log_file = self._bestand, None, None, None
+        if bestand is not None:
+            try:
+                bestand.close()
+            except Exception:
+                pass

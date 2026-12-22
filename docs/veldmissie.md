@@ -69,10 +69,13 @@ shapely: randen per veelhoek in banden van 2 m).
 - Het pad is een polylijn met booglengte `s`. Voortgang = projectie van de robot op het pad, alleen vooruit en
   gezocht in een venster (1 m terug, 6 m vooruit), zodat een rondje vlak langs een eerder rondje niet verspringt.
 - Rechte banen stuurt de `LijnRegelaar` (Stanley met integrator, als de AB-banen). Bochten, rondjes en overgangen
-  gaan met pure pursuit op een punt `missie.lookahead_m` (1,5 m) verder **langs het pad**.
+  volgt hij met vooruitsturing op de kromming van het pad plus terugsturen op de afwijking, net als de
+  kopakkerbochten van de AB-missie. Het in- en uitsturen loopt geleidelijk (`navigation.curve_blend_s`) en de kleine
+  correcties worden licht gedempt (`navigation.curve_smoothing_s`). `missie.pad_regelaar: "pure_pursuit"` geeft de oude manier terug (mikken op een
+  punt `missie.lookahead_m` verder langs het pad); de aanloop naar het pad gaat altijd zo.
 - Snelheid per segment, met op tijd afremmen voor een langzamer segment, voor een oversteek en voor het eind.
 - Start kan binnen 30 m van het startpunt; de robot rijdt naar het pad en volgt het zodra hij er op 0,5 m is.
-- Segment met `"bevestigen": true` (oversteek): stoppen aan het begin, status *wacht op vrijgave*, verder na de
+- Segment met `"bevestigen": true` (oversteek): stoppen aan het begin (ook als hij er bij hervatten al in staat), status *wacht op vrijgave*, verder na de
   knop *Vrijgeven* (`POST /api/missie/vrijgeven`). In een `doorgang` stopt hij als hij verder dan
   `breedte / 2 - halve robotbreedte` naast de lijn komt.
 - Stopt de missie (stopknop, storing, geofence, GNSS), dan staat de voortgang op schijf en gaat *Hervat* verder
@@ -125,15 +128,18 @@ in de hoek zelf (het werktuig hangt 0,6 m achter de achteras).
 
 Een segment met `"richting": "achteruit"` rijdt de missievolger achteruit:
 
-- Sturen: pure pursuit voor een robot die met zijn achterkant vooruit rijdt (koers + 180 graden), de stuurhoek
-  gespiegeld. Het doelpunt ligt nooit voorbij het keerpunt.
+- Sturen: vooruitsturing op de kromming plus terugsturen op de afwijking en de koersfout van de achteras, de
+  stuurhoek gespiegeld (`LijnRegelaar.stuur_achteruit`).
+- Na een keerpunt richt hij eerst stilstaand de voorwielen voor het nieuwe stuk (`missie.keer_voorsturen`). Dat kost
+  een halve seconde per keer en meer kracht van de stuurmotoren; `false` zet het uit.
 - Keerpunt (wissel vooruit/achteruit): op tijd afremmen, het laatste stuk kruipen (`missie.kruip_snelheid_kmh`),
   binnen `missie.keer_marge_m` stoppen en pas als hij stilstaat (`missie.keer_stil_kmh`) het volgende segment in.
   Status `KEREN`.
 - Voortgang: rond een keerpunt loopt het pad over zichzelf terug; de projectie zoekt dan niet voorbij het keerpunt
   en niet terug in het segment van de andere richting.
 - Hervatten midden in een manoeuvre begint op de rand ervoor, vooruit.
-- De geofence bewaakt achteruit al (remweg achteruit, zie boven); de GNSS-positie houdt rekening met de rijrichting.
+- De geofence bewaakt achteruit al (remweg achteruit, zie boven). Rijdt hij achteruit, dan stopt alleen een dichte
+  achterkant de missie, niet de grens waar hij net van wegrijdt; de GNSS-positie houdt rekening met de rijrichting.
 
 ## Efficiënt, stukjes missen mag
 
@@ -184,7 +190,7 @@ POST   /api/geofence/overbruggen       {"seconden": 60}   DELETE = bewaking weer
 GET    /api/missies                    missies op de robot, met de bewaarde voortgang
 GET    /api/missies/<naam>             het missiebestand        PUT = neerzetten, DELETE = weghalen
 POST   /api/missie/start               {"naam", "hervat": false, "max_kmh": null}
-POST   /api/missie/stop                voortgang blijft bewaard
+POST   /api/missie/stop                voortgang blijft bewaard; handmatig rijden kan pas na loslaten
 POST   /api/missie/vrijgeven           verder na een oversteek
 POST   /api/missie/update              {"max_kmh", "lookahead_m"} tijdens het rijden
 GET    /api/missie/live?spoor_vanaf=N  positie, missie, geofence en nieuw spoor (voor de kaart)
@@ -235,7 +241,7 @@ eronder is het oorspronkelijke voorstel.
 | Punt | Stand |
 | --- | --- |
 | 1. Bulk-upload | gedaan (`PUT /api/waypoints`, `PUT /api/missies/<naam>`, `PUT /api/kaart`) |
-| 2. Rijden langs een pad | gedaan (`MissieVolger`); de kromming-voorsturing is niet nodig gebleken, pure pursuit op het pad volstaat |
+| 2. Rijden langs een pad | gedaan (`MissieVolger`); met vooruitsturing op de kromming (dec 2026) |
 | 3. Snelheid per segment | gedaan |
 | 4. Werktuig omhoog/omlaag | **open**: `werktuig_omlaag` wordt gemeld, er is nog geen `WerktuigController`, voorloop of naloop |
 | 5. Geofence | gedaan, en breder dan voorgesteld: ook zonder missie en bij handmatig rijden, uit `data/kaart.json` |

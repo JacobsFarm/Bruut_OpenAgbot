@@ -100,17 +100,19 @@ class Veelhoek:
                 binnen = not binnen
         return binnen
 
-    def afstand(self, x, y):
-        """Kortste afstand van het punt tot de rand (m)."""
-        best = float("inf")
-        for x1, y1, x2, y2 in self.randen:
-            dx, dy = x2 - x1, y2 - y1
-            t = ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)
-            t = 0.0 if t < 0.0 else 1.0 if t > 1.0 else t
-            d = math.hypot(x - (x1 + t * dx), y - (y1 + t * dy))
-            if d < best:
-                best = d
-        return best
+    def rand_binnen(self, x, y, marge):
+        """Ligt de rand hoogstens 'marge' meter van het punt? Kijkt alleen in de banden eromheen."""
+        if (x < self.x0 - marge or x > self.x1 + marge or y < self.y0 - marge or y > self.y1 + marge):
+            return False
+        for b in range(int(math.floor((y - marge - self.y0) / BAND_M)),
+                       int(math.floor((y + marge - self.y0) / BAND_M)) + 1):
+            for x1, y1, x2, y2 in self.banden.get(b, ()):
+                dx, dy = x2 - x1, y2 - y1
+                t = ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)
+                t = 0.0 if t < 0.0 else 1.0 if t > 1.0 else t
+                if math.hypot(x - (x1 + t * dx), y - (y1 + t * dy)) <= marge:
+                    return True
+        return False
 
 
 class Zone:
@@ -382,7 +384,13 @@ class GeofenceBewaker:
         self._poort_tijd = time.monotonic()
 
     def _hoeken(self, x, y, heading, marge, werktuig_half):
-        """Hoeken en zijmiddens van de robot plus de einden van het werktuig, in lokale meters."""
+        """
+        De omtrek van robot en werktuig als punten, in lokale meters. Eerst de
+        vier hoeken en de zijmiddens (en de einden van het werktuig op 8 en 9,
+        zie omtrek()), daarna om de STAP_M een punt langs de randen: een nest,
+        paaltje of gat van een paar decimeter mag niet tussen twee punten
+        door glippen.
+        """
         h = math.radians(heading)
         fx, fy = math.sin(h), math.cos(h)
         rx, ry = fy, -fx
@@ -395,7 +403,20 @@ class GeofenceBewaker:
             w = werktuig_half + marge
             lokaal += [(self.werktuig_vooruit, -w), (self.werktuig_vooruit, w),
                        (self.werktuig_vooruit, -(w + half) / 2.0), (self.werktuig_vooruit, (w + half) / 2.0)]
+            lokaal += self._tussen((self.werktuig_vooruit, -w), (self.werktuig_vooruit, w))
+        voor, achter = self.voor + marge, self.achter - marge
+        for a, b in (((voor, -half), (voor, half)), ((achter, -half), (achter, half)),
+                     ((achter, -half), (voor, -half)), ((achter, half), (voor, half))):
+            lokaal += self._tussen(a, b)
         return [(x + fx * f + rx * r, y + fy * f + ry * r) for f, r in lokaal]
+
+    STAP_M = 0.25
+
+    @classmethod
+    def _tussen(cls, a, b):
+        """Punten tussen a en b (zonder de einden), hoogstens STAP_M uit elkaar."""
+        n = int(math.ceil(math.hypot(b[0] - a[0], b[1] - a[1]) / cls.STAP_M))
+        return [(a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n) for i in range(1, n)]
 
     @staticmethod
     def _verder(x, y, heading, afstand, kromming):
@@ -411,32 +432,44 @@ class GeofenceBewaker:
         return cx - r * math.cos(h2), cy + r * math.sin(h2), math.degrees(h2)
 
     def _tel(self, punten, bronnen, scherp):
-        """Aantal punten op een verboden plek, de eerste reden, en de geraakte zones."""
-        fout, reden, geraakt, mijden = 0, None, [], None
+        """
+        Hoeveel punten er per verboden gebied (of andere reden) in staan, de
+        eerste reden, de geraakte zones, en een zone die alleen gemeden wordt.
+        """
+        fout, reden, geraakt, mijden = {}, None, [], None
         for bron, frame_punten in zip(bronnen, punten):
             if bron is None:
                 continue
             zones = bron.actieve_zones()
             for (x, y) in frame_punten:
-                slecht = None
+                slecht = []
                 for z in zones:
                     if z.veelhoek.bevat(x, y):
                         if z.stoppen:
-                            slecht = z.tekst
+                            slecht.append((z, z.tekst))
                             if z not in geraakt:
                                 geraakt.append(z)
-                            break
-                        mijden = z.tekst
-                if slecht is None and bron.werkgebied is not None and not bron.werkgebied.bevat(x, y):
-                    slecht = "buiten het werkgebied van de kaart"
-                if slecht is None and scherp and bron is self.missie and bron.toegestaan:
-                    if not any(t.bevat(x, y) for t in bron.toegestaan):
-                        if min(t.afstand(x, y) for t in bron.toegestaan) > self.toegestaan_marge:
-                            slecht = "buiten het veld van de missie"
-                if slecht is not None:
-                    fout += 1
-                    reden = reden or slecht
+                        else:
+                            mijden = z.tekst
+                if bron.werkgebied is not None and not bron.werkgebied.bevat(x, y):
+                    slecht.append(("werkgebied", "buiten het werkgebied van de kaart"))
+                if scherp and bron is self.missie and bron.toegestaan and not any(
+                        t.bevat(x, y) or t.rand_binnen(x, y, self.toegestaan_marge) for t in bron.toegestaan):
+                    slecht.append(("veld", "buiten het veld van de missie"))
+                for sleutel, tekst in slecht:
+                    fout[sleutel] = fout.get(sleutel, 0) + 1
+                    reden = reden or tekst
         return fout, reden, geraakt, mijden
+
+    @staticmethod
+    def _open(straks, nu):
+        """
+        Mag hij die kant op? Ja als de robot daar nergens in komt, of verder
+        UIT komt dan hij nu staat - maar nooit het ene gebied uit en het
+        andere in.
+        """
+        return not straks or (sum(straks.values()) < sum(nu.values())
+                              and all(n <= nu.get(k, 0) for k, n in straks.items()))
 
     def _stap(self):
         if not self.aan:
@@ -450,10 +483,8 @@ class GeofenceBewaker:
         if kaart is None and missie is None:
             self._zet(OPEN, "geen_kaart")
             return
+        # Overbrugd: wel blijven rekenen, zodat de webinterface laat zien waar hij in staat.
         overbrugd = self.overbrugd_s > 0.0
-        if overbrugd:
-            # Wel blijven rekenen, zodat de webinterface laat zien waar hij in staat.
-            pass
 
         pos = self.gps.get_current_position()
         leeftijd = pos.get("positie_leeftijd_s")
@@ -500,9 +531,8 @@ class GeofenceBewaker:
         n0, reden0, geraakt, mijden = self._tel(nu, bronnen, scherp)
         nv, reden_v, _, _ = self._tel(punten(kijk), bronnen, scherp)
         na, reden_a, _, _ = self._tel(punten(-kijk), bronnen, scherp)
-        # Een richting is open als de robot daar nergens in komt, of er verder UIT komt dan hij nu staat.
-        vooruit = nv == 0 or nv < n0
-        achteruit = na == 0 or na < n0
+        vooruit = self._open(nv, n0)
+        achteruit = self._open(na, n0)
         reden = None
         if not vooruit:
             reden = reden_v or reden0

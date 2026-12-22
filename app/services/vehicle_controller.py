@@ -126,9 +126,14 @@ class VehicleController:
 
         timeout_s maakt er een dodemansknop van: komt er binnen die tijd geen
         nieuw commando, dan remt hij af tot stilstand. De handbediening geeft
-        die mee (wifi weg, telefoon op slot); de navigators sturen tien keer
-        per seconde en hebben hem niet nodig.
+        die mee (wifi weg, telefoon op slot), en de navigators ook.
         """
+        # Rekenfout of onzin over het netwerk (NaN, oneindig): elke vergelijking
+        # daarmee is onwaar, dus geen enkele grens hieronder zou hem stoppen.
+        if not (math.isfinite(speed_kmh) and math.isfinite(angle_degrees)):
+            self.logger.error(f"Ongeldig rijcommando ({speed_kmh} km/h, {angle_degrees} graden): stilstaan.")
+            speed_kmh, angle_degrees = 0.0, self._target[1]
+
         # 0. Begrens de gevraagde middenhoek. Doen we dit niet, dan kapt de
         #    stuurmodule straks alleen het binnenwiel af en staan de twee
         #    voorwielen niet meer in de juiste Ackermann-verhouding.
@@ -152,6 +157,13 @@ class VehicleController:
             f"Stuur: {angle_degrees:.1f}° (wiel L:{hoek_links:.1f}° R:{hoek_rechts:.1f}°) | "
             f"Doel: {speed_kmh:.2f} km/h"
         )
+
+    def stilstaan(self):
+        """
+        Afremmen tot stilstand met het stuur in de stand van nu. Recht zetten
+        (drive(0, 0)) trekt de robot uit de bocht zolang hij nog uitrolt.
+        """
+        self.drive(0.0, self._target[1])
 
     def stop(self):
         """Noodstop: Direct stoppen, negeer de vloeiende overgang."""
@@ -183,17 +195,17 @@ class VehicleController:
                 fout = f"stuur: {stuur}"
         return fout
 
-    @property
-    def blokkade(self):
+    def blokkade(self, richting=1):
         """
-        Waarom er nu niet VOORUIT gereden mag worden (geofence), of None. De
-        navigators rijden alleen vooruit en beeindigen hierop hun missie, net
-        als bij een drive_fault.
+        Waarom er nu niet vooruit (richting 1) of achteruit (-1) gereden mag
+        worden (geofence), of None. De navigators beeindigen hierop hun
+        missie, net als bij een drive_fault.
         """
         if self.rij_poort is None:
             return None
         poort = self.rij_poort()
-        return None if poort.vooruit else f"geofence: {poort.reden}"
+        open_ = poort.achteruit if richting < 0 else poort.vooruit
+        return None if open_ else f"geofence: {poort.reden}"
 
     def reset_drive_faults(self):
         """Vrijgeven na een stall of oververhitting. Hij blijft staan tot het volgende commando."""

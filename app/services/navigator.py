@@ -1,17 +1,10 @@
-import math
-import time
 import threading
-import logging
 
-from app.services.gnss_navigatie import GnssBewaker, LijnRegelaar, lijn_frame, peiling, norm180
+from app.services.gnss_navigatie import afstand_m, lijn_frame, peiling
+from app.services.rijlus import RijLus
 
-# Optioneel: Importeer je bestaande logger als je die nog gebruikt voor analyse
-try:
-    from app.services.logger import DriveLogger
-except ImportError:
-    DriveLogger = None
 
-class Navigator:
+class Navigator(RijLus):
     """
     De 'Routeplanner en Chauffeur' van de AgBot.
     Volgt een lijst met GPS-waypoints. Geheel onafhankelijk van
@@ -26,28 +19,8 @@ class Navigator:
     bepaalt of en hoe hard er gereden wordt.
     """
     def __init__(self, gps_system, vehicle_controller, config):
-        self.logger = logging.getLogger(__name__)
-        if DriveLogger:
-            self.drive_logger = DriveLogger()
-        else:
-            self.drive_logger = None
-        
-        # Geïnjecteerde modules
-        self.gps = gps_system
-        self.vehicle = vehicle_controller
-        
-        # Voertuig & Stuur parameters
-        self.wheelbase = config.get("vehicle", {}).get("wheelbase_m", 1.2)
-        steering_config = config.get("steering", {})
-        # Grootste stuurhoek van het virtuele midden. Dit is NIET de wiellimiet
-        # uit de config: het binnenste voorwiel staat bij Ackermann scherper dan
-        # het midden, dus de bruikbare middenhoek ligt lager. De
-        # VehicleController leidt hem af uit wielbasis en spoorbreedte.
-        self.max_angle = getattr(
-            vehicle_controller, "max_center_angle",
-            steering_config.get("max_angle_degrees", 45.0)
-        )
-        
+        super().__init__(gps_system, vehicle_controller, config)
+
         # Pure Pursuit & Navigatie instellingen
         nav_config = config.get("navigation", {})
         self.lookahead_distance = nav_config.get("lookahead_distance_m", 2.0)
@@ -58,12 +31,9 @@ class Navigator:
         self.waypoints = []
         self.current_wp_index = 0
         self.target_speed_kmh = 0.0
-        self.mode = "pure_pursuit"
-        
-        self.bewaker = GnssBewaker(config)
-        self.regelaar = LijnRegelaar(config, self.wheelbase, self.max_angle)
         self.mode = self.regelaar.soort
         self.segment_start = None      # (lat, lon) waar het huidige lijnstuk begint
+        self.route_nr = 0              # telt per geladen route: de integrator begint dan opnieuw
 
         self.is_active = False
         self.nav_thread = None
@@ -76,6 +46,7 @@ class Navigator:
         :param waypoints: Lijst met dicts [{"lat": 52.1, "lon": 4.1}, ...]
         """
         self.waypoints = waypoints
+        self.route_nr += 1
         self.current_wp_index = 0
         self.segment_start = None
         self.target_speed_kmh = speed_kmh
@@ -139,40 +110,34 @@ class Navigator:
                 self.drive_logger.stop_log()
 
     def _run_loop(self):
-        epoch = -1
-        vorige = time.time()
+        self._begin_lus()
         while self.is_active and self.current_wp_index < len(self.waypoints):
-            # Rekenen zodra er een nieuwe meting is (25 Hz); na 0.1 s zonder
-            # data toch een rondje, dan zet de GnssBewaker hem stil.
-            epoch = self.gps.wacht_op_epoch(epoch, timeout=0.1)
-            nu = time.time()
-            dt, vorige = nu - vorige, nu
+            self._wacht_op_meting()
 
-            # 0. Aandrijving in orde? CAN weg, een VESC-fout of een vastgelopen
-            #    wiel beeindigt de missie; opnieuw rijden gaat via een nieuwe start.
-            fout = self.vehicle.drive_fault
-            if fout:
+            # 0. Aandrijving en geofence in orde?
+            reden = self._stopreden()
+            if reden:
                 self.state = "FOUT"
-                self.status_message = f"Aandrijving: {fout}"
-                self.logger.error(f"Navigatie gestopt, aandrijving: {fout}")
-                break
-            # Geofence: vooruit zou hij een verboden gebied (sloot) in rijden.
-            grens = self.vehicle.blokkade
-            if grens:
-                self.state = "FOUT"
-                self.status_message = f"Gestopt - {grens}"
-                self.logger.error(f"Navigatie gestopt, {grens}")
+                self.status_message = f"Gestopt - {reden}"
+                self.logger.error(f"Navigatie gestopt, {reden}")
                 break
 
-            # 1. Nieuwste GNSS-meting, en mag daarop gereden worden?
+            # 1. Nieuwste GNSS-meting, en mag daarop gereden worden? Voor het
+            #    laatste punt remt hij op tijd af tot de aankomstdrempel.
             curr_pos = self.gps.get_current_position()
-            snelheid, melding = self.bewaker.beoordeel(curr_pos, self.target_speed_kmh)
+            target_wp = self.waypoints[self.current_wp_index]
+            is_last_wp = (self.current_wp_index == len(self.waypoints) - 1)
+            distance = afstand_m(curr_pos["lat"], curr_pos["lon"], target_wp["lat"], target_wp["lon"])
+            gevraagd = self.target_speed_kmh
+            if is_last_wp:
+                gevraagd = min(gevraagd, max(0.5, self._remgrens_kmh(distance - self.arrival_threshold_final)))
+            snelheid, melding = self.bewaker.beoordeel(curr_pos, gevraagd)
             if snelheid <= 0.0:
                 if self.state != "WACHT_OP_GNSS":
                     self.logger.warning(f"Navigatie wacht: {melding}")
                 self.state = "WACHT_OP_GNSS"
                 self.status_message = melding
-                self.vehicle.drive(0.0, 0.0) # Veiligheid: stilstaan zonder goede GNSS
+                self.vehicle.stilstaan()
                 continue
 
             self.state = "RIJDEN"
@@ -184,14 +149,11 @@ class Navigator:
                 self.segment_start = (curr_lat, curr_lon)
 
             # 2. Huidig lijnstuk: van segment_start naar het doelpunt
-            target_wp = self.waypoints[self.current_wp_index]
-            is_last_wp = (self.current_wp_index == len(self.waypoints) - 1)
             start_lat, start_lon = self.segment_start
-            lengte = self._calculate_distance(start_lat, start_lon, target_wp["lat"], target_wp["lon"])
-            distance = self._calculate_distance(curr_lat, curr_lon, target_wp["lat"], target_wp["lon"])
+            lengte = afstand_m(start_lat, start_lon, target_wp["lat"], target_wp["lon"])
             if lengte < 0.5:
                 # Punt ligt op het vorige (of op de startplek): koers recht naar het punt.
-                lijn_koers = self._calculate_bearing(curr_lat, curr_lon, target_wp["lat"], target_wp["lon"])
+                lijn_koers = peiling(curr_lat, curr_lon, target_wp["lat"], target_wp["lon"])
                 langs, afwijking = 0.0, 0.0
             else:
                 lijn_koers = peiling(start_lat, start_lon, target_wp["lat"], target_wp["lon"])
@@ -218,7 +180,7 @@ class Navigator:
             final_steering_angle = self.regelaar.stuur(
                 curr_heading, lijn_koers, afwijking, curr_pos.get("speed_kmh", 0.0),
                 curr_pos.get("draaisnelheid_dps", 0.0), self.lookahead_distance,
-                lijn_id=(id(self.waypoints), self.current_wp_index), dt=dt
+                lijn_id=(self.route_nr, self.current_wp_index), dt=self._dt
             )
 
             # 5. STUUR HET VOERTUIG AAN
@@ -230,52 +192,7 @@ class Navigator:
             )
 
             # 6. LOGGING
-            if self.drive_logger:
-                try:
-                    self.drive_logger.log_regel(
-                        wp_idx=self.current_wp_index,
-                        modus=self.mode,
-                        lat=curr_lat,
-                        lon=curr_lon,
-                        fix=curr_pos.get("fix", 0),
-                        hdop=curr_pos.get("hdop", 99.0),
-                        heading_echt=curr_heading,
-                        heading_doel=lijn_koers,
-                        heading_fout=norm180(lijn_koers - curr_heading),
-                        stuurhoek=final_steering_angle,
-                        doel_kmh=snelheid,
-                        echt_kmh=curr_pos.get("speed_kmh", 0.0),
-                        dist_wp=distance,
-                        lookahead=self.lookahead_distance,
-                        dt=dt,
-                        motor=self.vehicle.log_snapshot(),
-                        xte=afwijking, regelaar=self.regelaar.soort, gnss=curr_pos
-                    )
-                except Exception as e:
-                    self.logger.error(f"Fout bij loggen: {e}")
+            self._log(curr_pos, self.mode, self.current_wp_index, lijn_koers, final_steering_angle, snelheid,
+                      distance, self.lookahead_distance, afwijking, self.regelaar.soort)
 
         # Afronden (stoppen, logbestand afsluiten) gebeurt in _navigation_loop().
-
-    # --- HULPFUNCTIES (Wiskunde) ---
-
-    def _calculate_distance(self, lat1, lon1, lat2, lon2):
-        """Berekent de afstand in meters tussen twee GPS coördinaten (Haversine)."""
-        R = 6371000.0 # Aardstraal in meters
-        phi1, phi2 = math.radians(lat1), math.radians(lat2)
-        delta_phi = math.radians(lat2 - lat1)
-        delta_lambda = math.radians(lon2 - lon1)
-        
-        a = math.sin(delta_phi / 2)**2 + math.cos(phi1) * math.cos(phi2) * math.sin(delta_lambda / 2)**2
-        c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-        return R * c
-
-    def _calculate_bearing(self, lat1, lon1, lat2, lon2):
-        """Berekent de kompasrichting (0-360 graden) van positie 1 naar positie 2."""
-        phi1, phi2 = math.radians(lat1), math.radians(lat2)
-        delta_lambda = math.radians(lon2 - lon1)
-        
-        y = math.sin(delta_lambda) * math.cos(phi2)
-        x = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(delta_lambda)
-        
-        bearing = math.degrees(math.atan2(y, x))
-        return (bearing + 360) % 360

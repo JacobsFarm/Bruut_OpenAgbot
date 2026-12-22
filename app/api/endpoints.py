@@ -35,37 +35,53 @@ class Bestuurder:
     scherm (de desktop-app, een andere telefoon) niet tegelijk commando's
     sturen: om de beurt een ander commando is erger dan geen van beide. Wie
     rijdt houdt het stuur tot hij loslaat (snelheid 0) of zijn dodemansknop
-    verloopt. De noodstop (/api/stop) gaat hier niet langs en werkt altijd,
-    vanaf elk apparaat.
+    verloopt. De noodstop (/api/stop) werkt altijd, vanaf elk apparaat.
+
+    Na een noodstop moet wie er reed eerst LOSLATEN. Zijn schuif staat dan nog
+    op rijden en stuurt tien keer per seconde een commando: zonder dit slot
+    reed de robot 0,1 s na de stop gewoon weer weg.
     """
+    ONBEKEND = "onbekend apparaat"
+
     def __init__(self):
         self._lock = threading.Lock()
         self.bron = None
         self._tot = 0.0
+        self._gestopt = None            # wie reed er toen de noodstop kwam
+        self._gestopt_tot = 0.0
 
     def neem(self, bron, rijdt, timeout_s):
-        """True als 'bron' nu mag sturen; anders rijdt een ander apparaat."""
-        bron = bron or "onbekend apparaat"
+        """None als 'bron' nu mag sturen, anders de reden waarom niet."""
+        bron = bron or self.ONBEKEND
         nu = time.monotonic()
         with self._lock:
+            if bron == self._gestopt:
+                if rijdt and nu < self._gestopt_tot:
+                    self._gestopt_tot = nu + timeout_s      # houdt vast: het slot blijft
+                    return "gestopt: laat de snelheid eerst los (naar 0)"
+                self._gestopt = None
             if self.bron is not None and bron != self.bron and nu < self._tot:
-                return False
+                return f"een ander apparaat rijdt nu ({self.bron})"
             if rijdt:
                 self.bron, self._tot = bron, nu + timeout_s
             else:
                 self.bron = None
-            return True
+            return None
 
-    def huidige(self):
+    def noodstop(self, timeout_s):
+        """Wie nu rijdt moet eerst loslaten (snelheid 0, of zo lang stil)."""
+        nu = time.monotonic()
         with self._lock:
-            return self.bron if time.monotonic() < self._tot else None
-
-    def los(self):
-        with self._lock:
+            if self.bron is not None and nu < self._tot:
+                self._gestopt, self._gestopt_tot = self.bron, nu + timeout_s
             self.bron = None
 
 
 bestuurder = Bestuurder()
+# Een rijcommando en een noodstop gaan nooit door elkaar: een commando dat al
+# onderweg was mag de wielen niet NA de stop alsnog laten draaien.
+_rij_slot = threading.Lock()
+
 
 class SteeringEnableCommand(BaseModel):
     enable: bool
@@ -100,9 +116,9 @@ class ABMissionCommand(BaseModel):
     kant: str = "rechts"
 
 class ABSliderUpdateCommand(BaseModel):
-    lookahead_m: float = None
-    target_speed_kmh: float = None
-    turn_speed_kmh: float = None
+    lookahead_m: Optional[float] = None
+    target_speed_kmh: Optional[float] = None
+    turn_speed_kmh: Optional[float] = None
 
 class PurePursuitStartCommand(BaseModel):
     target_speed_kmh: float
@@ -117,14 +133,14 @@ class DirectPurePursuitCommand(BaseModel):
     gain: float
 
 class SliderUpdateCommand(BaseModel):
-    target_speed_kmh: float = None
-    lookahead_distance: float = None
-    gain: float = None
+    target_speed_kmh: Optional[float] = None
+    lookahead_distance: Optional[float] = None
+    gain: Optional[float] = None
 
 class Waypoint(BaseModel):
     lat: float
     lon: float
-    way_point_name: str = None
+    way_point_name: Optional[str] = None
 
 class MissieStartCommand(BaseModel):
     naam: str
@@ -138,38 +154,44 @@ class MissieUpdateCommand(BaseModel):
 class OverbrugCommand(BaseModel):
     seconden: Optional[float] = None
 
+def stop_navigators():
+    for nav in (navigator, ab_navigator, missie_volger):
+        if nav.is_active:
+            nav.stop()
+
 def stop_alle_navigatie():
-    if navigator.is_active:
-        navigator.stop()
-    if ab_navigator.is_active:
-        ab_navigator.stop()
-    if missie_volger.is_active:
-        missie_volger.stop()
+    stop_navigators()
     # Wie een navigator start of stopt, rijdt niet meer met een overbrugde geofence.
     geofence.stop_overbrugging()
 
-def laad_ab_lijnen():
-    if os.path.exists(AB_LIJNEN_FILE):
-        try:
-            with open(AB_LIJNEN_FILE, 'r') as f:
-                return json.load(f)
-        except Exception:
-            return []
-    return []
+def stop_alles():
+    """
+    Noodstop. EERST de wielen, dan pas de navigators: op hun thread wachten kan
+    een seconde duren. Daarna nog een keer de wielen, voor het geval er net nog
+    een rijcommando onderweg was.
+    """
+    vehicle_controller.stop()
+    with _rij_slot:
+        bestuurder.noodstop(vehicle_controller.manual_timeout_s)
+        stop_alle_navigatie()
+        vehicle_controller.stop()
 
-def laad_waypoints():
-    if os.path.exists(WAYPOINTS_FILE):
-        try:
-            with open(WAYPOINTS_FILE, 'r') as f:
-                return json.load(f)
-        except Exception:
-            return []
-    return []
+def lees_lijst(pad):
+    """Een lijst uit een json-bestand; leeg als het er niet is of onleesbaar is."""
+    try:
+        with open(pad, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return []
 
 def bewaar_waypoints(data):
+    # Via een tijdelijk bestand: valt de stroom weg tijdens het schrijven, dan
+    # staat de oude route er nog.
     os.makedirs(os.path.dirname(WAYPOINTS_FILE), exist_ok=True)
-    with open(WAYPOINTS_FILE, 'w') as f:
-        json.dump(data, f, indent=4)
+    tmp = WAYPOINTS_FILE + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(data, f, indent=4, ensure_ascii=False)
+    os.replace(tmp, WAYPOINTS_FILE)
 
 def geofence_kort():
     poort = geofence.poort()
@@ -208,13 +230,11 @@ def get_status():
 
 @router.get("/ab_lijnen")
 def get_ab_lijnen():
-    return laad_ab_lijnen()
+    return lees_lijst(AB_LIJNEN_FILE)
 
 @router.post("/stop")
 def noodstop():
-    stop_alle_navigatie()
-    vehicle_controller.stop()
-    bestuurder.los()
+    stop_alles()
     return {"status": "stopped"}
 
 @router.get("/info")
@@ -235,17 +255,19 @@ def info():
 
 @router.post("/nav/manual_drive")
 def manual_drive(cmd: ManualDriveCommand):
-    # Eén apparaat tegelijk: rijdt een ander, dan doet dit commando niets.
-    if not bestuurder.neem(cmd.bron, cmd.speed_kmh != 0.0, vehicle_controller.manual_timeout_s):
+    with _rij_slot:
+        return _manual_drive(cmd)
+
+def _manual_drive(cmd):
+    # Eén apparaat tegelijk, en na een noodstop eerst loslaten.
+    geweigerd = bestuurder.neem(cmd.bron, cmd.speed_kmh != 0.0, vehicle_controller.manual_timeout_s)
+    if geweigerd:
         if cmd.speed_kmh != 0.0:
-            vehicle_controller.aandrijf_log.gebeurtenis(
-                f"handmatig geweigerd: een ander apparaat rijdt ({bestuurder.huidige() or 'onbekend'})")
-        return {"status": "blocked", "msg": f"een ander apparaat rijdt nu ({bestuurder.huidige() or 'onbekend'})"}
+            vehicle_controller.aandrijf_log.gebeurtenis(f"handmatig geweigerd: {geweigerd}")
+        return {"status": "blocked", "msg": geweigerd}
     # Niet via stop_alle_navigatie(): handmatig rijden is juist waar een
     # overbrugde geofence voor bedoeld is.
-    for nav in (navigator, ab_navigator, missie_volger):
-        if nav.is_active:
-            nav.stop()
+    stop_navigators()
     # Schaal op de maximale MIDDENHOEK, niet op de wiellimiet uit de config.
     # Het binnenste voorwiel staat bij Ackermann scherper dan het virtuele
     # midden; zou de schuif op de wiellimiet schalen, dan doet het laatste stuk
@@ -455,11 +477,11 @@ def ab_live(spoor_vanaf: int = 0):
 
 @router.get("/waypoints")
 def get_waypoints():
-    return laad_waypoints()
+    return lees_lijst(WAYPOINTS_FILE)
 
 @router.post("/waypoints")
 def add_waypoint(wp: Waypoint):
-    waypoints = laad_waypoints()
+    waypoints = lees_lijst(WAYPOINTS_FILE)
     naam = wp.way_point_name.strip() if wp.way_point_name else ""
     if not naam:
         naam = f"point {len(waypoints) + 1}"
@@ -586,8 +608,7 @@ def start_missie(cmd: MissieStartCommand):
 @router.post("/missie/stop")
 def stop_missie():
     """Missie stoppen; de voortgang blijft bewaard (start met hervat = true gaat verder)."""
-    stop_alle_navigatie()
-    vehicle_controller.stop()
+    stop_alles()
     return {"status": "stopped", "missie": missie_volger.status()}
 
 @router.post("/missie/vrijgeven")
@@ -600,7 +621,10 @@ def missie_vrijgeven():
 @router.post("/missie/update")
 def missie_update(cmd: MissieUpdateCommand):
     """Live aanpassen: bovengrens voor de snelheid (0 of null = snelheden van de missie) en de lookahead in bochten."""
-    missie_volger.max_kmh = cmd.max_kmh if cmd.max_kmh else None
+    # Alleen aanpassen wat er in het bericht staat: wie alleen de lookahead
+    # verzet, haalt de snelheidsgrens er niet mee weg.
+    if "max_kmh" in cmd.model_fields_set:
+        missie_volger.max_kmh = cmd.max_kmh or None
     if cmd.lookahead_m is not None:
         missie_volger.lookahead_m = max(0.5, min(5.0, cmd.lookahead_m))
     return {"status": "ok", "max_kmh": missie_volger.max_kmh, "lookahead_m": missie_volger.lookahead_m}
@@ -621,7 +645,7 @@ def missie_live(spoor_vanaf: int = 0):
 @router.post("/nav/start_pure_pursuit")
 def start_pure_pursuit(cmd: PurePursuitStartCommand):
     stop_alle_navigatie()
-    waypoints = laad_waypoints()
+    waypoints = lees_lijst(WAYPOINTS_FILE)
     if not waypoints:
         return {"status": "error", "msg": "Geen waypoints geladen"}
     navigator.lookahead_distance = cmd.lookahead_distance

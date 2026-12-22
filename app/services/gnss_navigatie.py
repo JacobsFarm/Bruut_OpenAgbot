@@ -4,13 +4,15 @@ een echte neus-heading (THS) en RTK-positie op 25 Hz, met de draaisnelheid,
 de leeftijd van de data en de leeftijd van de RTK-correcties erbij.
 
   GnssBewaker     - mag er op deze meting gereden worden, en hoe hard?
-  LijnRegelaar    - stuurhoek om een rechte lijn te volgen: Stanley (standaard)
-                    of pure pursuit.
+  LijnRegelaar    - stuurhoek om een lijn of een gebogen pad te volgen:
+                    Stanley (standaard) of pure pursuit.
+  LijnOppakker    - ligt hij al op de lijn, of komt hij er nog naartoe?
 
 Alle hoeken in KOMPAS-graden (0 = noord, met de klok mee) en een positieve
 stuurhoek is naar rechts, net als in de rest van het systeem.
 """
 import math
+from collections import deque
 
 R_EARTH = 6371000.0
 
@@ -35,6 +37,14 @@ def peiling(lat1, lon1, lat2, lon2):
     y = math.sin(dlmb) * math.cos(phi2)
     x = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dlmb)
     return math.degrees(math.atan2(y, x)) % 360.0
+
+
+def afstand_m(lat1, lon1, lat2, lon2):
+    """Afstand in meters tussen twee posities (haversine)."""
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    a = (math.sin((phi2 - phi1) / 2) ** 2
+         + math.cos(phi1) * math.cos(phi2) * math.sin(math.radians(lon2 - lon1) / 2) ** 2)
+    return R_EARTH * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
 def pad_krommingen(xs, ys, max_kromming=None, venster=0):
@@ -72,32 +82,117 @@ def pad_krommingen(xs, ys, max_kromming=None, venster=0):
     return k
 
 
-def kromming_vooruit(krommingen, afstanden, idx, snelheid_mps, wielbasis, stuursnelheid_dps, horizon_s=1.5):
-    """
-    De kromming waarop NU gestuurd moet worden, vanaf padpunt idx.
+# Tijd tussen het besluit om te sturen en het moment dat de wielen op gang zijn (s).
+STUUR_TRAAG_S = 0.1
 
-    De stuurmotoren draaien met een eindige snelheid. Gaat het pad verderop
-    van recht naar een boog (of van een boog linksom naar een boog rechtsom),
-    dan moeten ze beginnen te draaien VOORDAT de robot daar is: de helft van
-    de tijd die de wissel kost ervoor, de andere helft erna. Zo ligt de
-    onvermijdelijke fout gelijk verdeeld rond het overgangspunt in plaats van
-    helemaal erachter. Bij 2 km/h en een wissel van 25 graden is dat ca. 20 cm
-    eerder; een vaste lookahead (pure pursuit, 1,5 m) begint 7x te vroeg en
-    snijdt de bocht af.
 
-    afstanden[i] = booglengte van het pad tot punt i (m).
+def pad_koers(koers_stuk, krommingen, afstanden, i, s):
     """
-    k_nu = krommingen[idx]
-    hoek_nu = math.degrees(math.atan(wielbasis * k_nu))
+    Koers van een gebogen pad op booglengte s, op het stuk [i, i+1]. De koers
+    van het stuk zelf (koers_stuk) geldt in het midden ervan; op een boog met
+    een punt per 0,5 m verspringt die bij elk punt bijna 10 graden, en het
+    stuur sprong mee. Met de kromming loopt hij vloeiend door.
+    """
+    midden = 0.5 * (afstanden[i] + afstanden[i + 1])
+    kromming = 0.5 * (krommingen[i] + krommingen[i + 1])
+    return (koers_stuk + math.degrees(kromming * (s - midden))) % 360.0
+
+
+def boog_afwijking(afwijking_m, krommingen, afstanden, i, s):
+    """
+    Afwijking t.o.v. de boog in plaats van t.o.v. de rechte koorde tussen de
+    padpunten i en i+1. Midden tussen twee punten op 0,5 m ligt de boog ruim
+    1 cm naast de koorde; dat gaf bij elk padpunt een tikje op het stuur.
+    """
+    kromming = 0.5 * (krommingen[i] + krommingen[i + 1])
+    return afwijking_m + 0.5 * kromming * max(0.0, s - afstanden[i]) * max(0.0, afstanden[i + 1] - s)
+
+
+def kromming_vooruit(krommingen, afstanden, i, s, snelheid_mps, insturen_s):
+    """
+    De kromming waarop NU gestuurd moet worden, op booglengte s (op het stuk
+    na padpunt i).
+
+    Een pad gaat in een punt over van recht op een boog, maar een stuur draait
+    daar tijd over. Daarom het gemiddelde van de kromming over het stuk pad
+    waar hij in insturen_s overheen rijdt, met de robot in het midden: het
+    stuur begint de helft van die tijd voor de overgang en loopt gelijkmatig
+    door tot erna. Zo springt de stuuropdracht niet, en ligt de kleine fout
+    die overblijft gelijk verdeeld rond de overgang. STUUR_TRAAG_S schuift het
+    geheel naar voren voor het commando en het optrekken van de stappenmotoren.
+
+    afstanden[i] = booglengte van het pad tot punt i (m). De kromming van een
+    punt geldt van halverwege het vorige tot halverwege het volgende punt.
+    """
+    laatste = len(krommingen) - 1
     v = max(0.2, snelheid_mps)
-    eind = afstanden[idx] + v * horizon_s
-    for j in range(idx + 1, len(krommingen)):
-        if afstanden[j] > eind:
-            break
-        wissel_s = abs(math.degrees(math.atan(wielbasis * krommingen[j])) - hoek_nu) / stuursnelheid_dps
-        if afstanden[j] - afstanden[idx] <= v * wissel_s / 2.0:
-            k_nu = krommingen[j]
-    return k_nu
+    midden = s + v * STUUR_TRAAG_S
+    half = max(0.01, 0.5 * v * insturen_s)
+    begin, eind = midden - half, midden + half
+    j = i
+    while j > 0 and 0.5 * (afstanden[j - 1] + afstanden[j]) > begin:
+        j -= 1
+    som, a = 0.0, begin
+    while a < eind:
+        # Voor het eerste en na het laatste punt loopt de kromming gewoon door.
+        b = eind if j >= laatste else min(eind, 0.5 * (afstanden[j] + afstanden[j + 1]))
+        if b > a:
+            som += krommingen[j] * (b - a)
+            a = b
+        j += 1
+    return som / (eind - begin)
+
+
+class LijnOppakker:
+    """
+    Na een bocht (en bij de start) komt hij centimeters naast de lijn en een
+    paar graden scheef binnen. Tot hij binnen lane_capture_xte_m EN
+    lane_capture_heading_deg op de lijn ligt, hoort de integrator van de
+    LijnRegelaar stil te staan: wat die in de aanloop optelt is geen vaste
+    fout, en het kost daarna meters om het weer kwijt te raken. In de sim:
+    afwijking na de eerste 5 m gewas van 1,3-2,3 naar 0,4-1,1 cm RMS.
+
+    Een vaste fout groter dan de drempel (helling, scheef stuur) moet juist
+    WEL weg: komt hij STIL_S lang niet dichter bij de lijn, dan is de aanloop
+    voorbij en gaat de integrator ook aan. lane_capture_timeout_s rijden is
+    het laatste vangnet. lane_capture_xte_m = 0 zet het wachten uit.
+    """
+    STIL_S = 1.5             # zo lang ...
+    STIL_M = 0.02            # ... binnen deze bandbreedte = hij komt niet dichterbij
+
+    def __init__(self, config):
+        nav = config.get("navigation", {})
+        self.xte_m = float(nav.get("lane_capture_xte_m", 0.05))
+        self.koers_deg = float(nav.get("lane_capture_heading_deg", 3.0))
+        self.timeout_s = float(nav.get("lane_capture_timeout_s", 20.0))
+        self.nieuwe_lijn()
+
+    def nieuwe_lijn(self, lijn_id=None):
+        self._lijn = lijn_id
+        self.opgepakt = False
+        self._tijd = 0.0
+        self._venster = deque()          # (rijtijd, afwijking) van de laatste STIL_S
+
+    def bijwerken(self, afwijking_m, koersfout_deg, dt, lijn_id=None):
+        """Per regelstap; eenmaal opgepakt blijft dat zo tot de volgende lijn. Geeft 'opgepakt'."""
+        if lijn_id != self._lijn:
+            self.nieuwe_lijn(lijn_id)
+        if self.opgepakt:
+            return True
+        self._tijd += dt
+        venster = self._venster
+        venster.append((self._tijd, afwijking_m))
+        stil = False
+        while self._tijd - venster[0][0] >= self.STIL_S:
+            stil = True
+            venster.popleft()
+        if stil:
+            waarden = [e for _, e in venster]
+            stil = max(waarden) - min(waarden) <= self.STIL_M and abs(koersfout_deg) <= 10.0
+        if (stil or self.xte_m <= 0.0 or self._tijd > self.timeout_s
+                or (abs(afwijking_m) <= self.xte_m and abs(koersfout_deg) <= self.koers_deg)):
+            self.opgepakt = True
+        return self.opgepakt
 
 
 class GnssBewaker:
@@ -224,6 +319,8 @@ class LijnRegelaar:
     I_GEM_TAU_S = 5.0
     I_LEER_MIN_S = 10.0
 
+    ACHTERUIT_M = 0.8        # lengte waarover hij achteruit naar het pad terugloopt
+
     def __init__(self, config, wielbasis, max_hoek):
         nav = config.get("navigation", {})
         self.soort = nav.get("line_controller", "stanley")
@@ -239,6 +336,9 @@ class LijnRegelaar:
         # Hoe snel de stuurmotoren een hoek halen (graden/s, inclusief hun
         # optrekramp): bepaalt hoe vroeg de vooruitsturing in een bocht begint.
         self.stuursnelheid_dps = max(5.0, float(nav.get("steering_rate_dps", 40.0)))
+        self.insturen_s = float(nav.get("curve_blend_s", 0.6))   # zo lang over het in- en uitsturen van een bocht
+        self.rust_s = max(0.0, float(nav.get("curve_smoothing_s", 0.15)))
+        self.begin()
         self.wielbasis = wielbasis
         self.max_hoek = max_hoek
         self._integraal = 0.0                                # graden stuur
@@ -247,6 +347,26 @@ class LijnRegelaar:
         self._i_gem = 0.0                                    # traag gemiddelde van de integrator
         self._i_tijd = 0.0                                   # seconden geintegreerd op deze lijn
         self._geleerd = {}                                   # leer_id -> integrator om mee te beginnen
+
+    def begin(self):
+        """Nieuwe rit: niets meenemen van hoe het stuur de vorige keer stond."""
+        self._regeling = None            # "lijn" of "boog": wie er het laatst stuurde
+        self._laatste = 0.0              # laatste stuurhoek (graden)
+        self._rest = 0.0                 # wat daarvan nog over is na een wissel van regeling
+        self._bijsturing = 0.0           # gladgestreken correctie bovenop de bocht (graden)
+
+    def _overnemen(self, regeling, hoek, dt):
+        """
+        Begrenst de stuurhoek. Neemt de bochtregeling het over van de
+        lijnregeling (of andersom), dan verdwijnt het verschil tussen die twee
+        in enkele tienden van een seconde in plaats van in een sprong.
+        """
+        if regeling != self._regeling:
+            self._rest = self._laatste - hoek if self._regeling else 0.0
+            self._regeling = regeling
+        self._rest *= self.rust_s / (self.rust_s + max(dt, 1e-3))
+        self._laatste = max(-self.max_hoek, min(self.max_hoek, hoek + self._rest))
+        return self._laatste
 
     def _nieuwe_lijn(self, lijn_id, leer_id):
         """Bewaart wat op de vorige lijn geleerd is en zet de integrator klaar voor de nieuwe."""
@@ -295,14 +415,33 @@ class LijnRegelaar:
         e_voor = afwijking_m + self.wielbasis * math.sin(math.radians(-koersfout))
         terug = math.degrees(math.atan2(-self.k * e_voor, self.v_zacht + v))
         hoek = self.k_koers * koersfout + terug - self.k_draai * draaisnelheid_dps + self._integraal
-        return max(-self.max_hoek, min(self.max_hoek, hoek))
+        return self._overnemen("lijn", hoek, dt)
 
-    def kromming_vooruit(self, krommingen, afstanden, idx, snelheid_kmh):
-        """De kromming waarop nu gestuurd moet worden (zie de functie kromming_vooruit)."""
-        return kromming_vooruit(krommingen, afstanden, idx, snelheid_kmh / 3.6, self.wielbasis,
-                                self.stuursnelheid_dps)
+    def volg_boog(self, koers_stuk, afwijking_m, krommingen, afstanden, i, s, snelheid_kmh):
+        """
+        Op stuk i van een gebogen pad, booglengte s: (koers van het pad,
+        afwijking ervan, kromming om nu op te sturen), voor stuur_pad() en
+        stuur_achteruit().
+        """
+        return (pad_koers(koers_stuk, krommingen, afstanden, i, s),
+                boog_afwijking(afwijking_m, krommingen, afstanden, i, s),
+                kromming_vooruit(krommingen, afstanden, i, s, snelheid_kmh / 3.6, self.insturen_s))
 
-    def stuur_pad(self, heading, pad_koers, afwijking_m, kromming, snelheid_kmh, draaisnelheid_dps):
+    def _met_bijsturing(self, vooruit, correctie, dt):
+        """
+        Stuurhoek van de bocht zelf plus de correctie, begrensd. De correctie
+        gaat door een licht filter (curve_smoothing_s): de ruis op de
+        GNSS-koers liet de stuurmotoren anders 25x per seconde een halve
+        graad heen en weer tikken. De bocht zelf komt van het pad en wordt
+        niet vertraagd.
+        """
+        if self._regeling != "boog":
+            self._bijsturing = correctie
+        elif dt > 0.0:
+            self._bijsturing += (correctie - self._bijsturing) * dt / (self.rust_s + dt)
+        return self._overnemen("boog", vooruit + self._bijsturing, dt)
+
+    def stuur_pad(self, heading, pad_koers, afwijking_m, kromming, snelheid_kmh, draaisnelheid_dps, dt):
         """
         Stuurhoek om een GEBOGEN pad te volgen (kopakkerbocht, rondje, overgang).
 
@@ -329,12 +468,30 @@ class LijnRegelaar:
         terug = math.degrees(math.atan2(-self.k * e_voor, self.v_zacht + v))
         vooruit = math.degrees(math.atan(self.wielbasis * kromming))
         draai_pad = math.degrees(v * kromming)
-        hoek = (vooruit + self.k_koers * koersfout + terug
-                - self.k_draai * (draaisnelheid_dps - draai_pad))
-        return max(-self.max_hoek, min(self.max_hoek, hoek))
+        correctie = self.k_koers * koersfout + terug - self.k_draai * (draaisnelheid_dps - draai_pad)
+        return self._met_bijsturing(vooruit, correctie, dt)
+
+    def stuur_achteruit(self, heading, pad_koers, afwijking_m, kromming, dt):
+        """
+        Stuurhoek om een pad ACHTERUIT te volgen. pad_koers, afwijking_m (+ =
+        rechts van het pad) en kromming zijn gezien in de rijrichting.
+
+        De achteras gaat voorop, dus die ligt op het pad zelf: vooruitsturing
+        op de kromming, plus terugsturen op afwijking en koersfout zodat hij
+        zonder doorschieten naar het pad loopt (kritisch gedempt, over een
+        lengte van ACHTERUIT_M). De voorwielen sturen achteruit gespiegeld.
+        """
+        koersfout = math.radians(norm180(heading + 180.0 - pad_koers))
+        l = self.ACHTERUIT_M
+        # Ver naast het pad hooguit onder 30 graden erheen, niet er dwars op.
+        fout = max(-0.5, min(0.5, afwijking_m / (2.0 * l)))
+        k = kromming - 2.0 / l * (fout + koersfout)
+        vooruit = -math.degrees(math.atan(self.wielbasis * kromming))
+        return self._met_bijsturing(vooruit, -math.degrees(math.atan(self.wielbasis * k)) - vooruit, dt)
 
     def pure_pursuit(self, doel_peiling, heading, lookahead_m):
         """Stuurhoek naar een punt op 'lookahead_m' meter in richting doel_peiling."""
         alpha = math.radians(norm180(doel_peiling - heading))
         hoek = math.degrees(math.atan2(2.0 * self.wielbasis * math.sin(alpha), max(0.5, lookahead_m)))
-        return max(-self.max_hoek, min(self.max_hoek, hoek))
+        self._regeling, self._laatste = "punt", max(-self.max_hoek, min(self.max_hoek, hoek))
+        return self._laatste

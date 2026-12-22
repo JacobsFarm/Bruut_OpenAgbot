@@ -1,16 +1,9 @@
 import math
-import time
 import threading
-import logging
 
-from app.services.gnss_navigatie import GnssBewaker, LijnRegelaar, pad_krommingen
-
-try:
-    from app.services.logger import DriveLogger
-except ImportError:
-    DriveLogger = None
-
-R_EARTH = 6371000.0
+from app.services.gnss_navigatie import (R_EARTH, LijnOppakker, afstand_m, lijn_frame, norm180,
+                                         pad_krommingen, peiling)
+from app.services.rijlus import RijLus
 
 
 def maak_baan_volgorde(aantal_banen, banen_overslaan=1):
@@ -35,7 +28,7 @@ def maak_baan_volgorde(aantal_banen, banen_overslaan=1):
     return volgorde
 
 
-class ABNavigator:
+class ABNavigator(RijLus):
     """
     AB-lijn navigator voor het rijden van parallelle banen ('swaths').
 
@@ -73,22 +66,7 @@ class ABNavigator:
     """
 
     def __init__(self, gps_system, vehicle_controller, config):
-        self.logger = logging.getLogger(__name__)
-        self.drive_logger = DriveLogger() if DriveLogger else None
-
-        self.gps = gps_system
-        self.vehicle = vehicle_controller
-
-        # Voertuig / stuur
-        self.wheelbase = config.get("vehicle", {}).get("wheelbase_m", 1.2)
-        # Grootste stuurhoek van het virtuele midden van de vooras. Dit is NIET
-        # de wiellimiet uit de config: het binnenste voorwiel staat bij Ackermann
-        # scherper dan het midden. Via deze waarde klopt ook de minimale
-        # draaicirkel hieronder, en daarmee de kopakkerbocht.
-        self.max_angle = getattr(
-            vehicle_controller, "max_center_angle",
-            config.get("steering", {}).get("max_angle_degrees", 45.0)
-        )
+        super().__init__(gps_system, vehicle_controller, config)
 
         # Navigatie-instellingen (met config-fallback)
         nav_cfg = config.get("navigation", {})
@@ -103,7 +81,8 @@ class ABNavigator:
         # pursuit de boog af en komt hij scheef de nieuwe baan in.
         self.turn_lookahead_m = nav_cfg.get("turn_lookahead_m", 1.5)
         # Bocht klaar als de koers binnen deze tolerantie van de nieuwe
-        # baanrichting ligt; de timeout voorkomt eindeloos rondjes draaien.
+        # baanrichting ligt; de timeout (in seconden RIJDEN, wachten op
+        # GNSS telt niet mee) voorkomt eindeloos rondjes draaien.
         self.turn_heading_tol_deg = nav_cfg.get("turn_heading_tolerance_deg", 5.0)
         self.turn_timeout_s = nav_cfg.get("turn_timeout_s", 90.0)
         # Sample-afstand van het bochtpad (m). Kleiner = gladder, meer punten.
@@ -122,19 +101,8 @@ class ABNavigator:
         self._bocht_cache = {}
         self.turn_kappa = []             # kromming per padpunt (1/m, + = rechts)
         self.turn_s = []                 # booglengte per padpunt (m)
-        # Baan oppakken: na een bocht (en bij de start) komt hij centimeters
-        # naast de lijn en een paar graden scheef binnen. Tot hij binnen deze
-        # afwijking EN koersfout op de lijn ligt, staat de integrator van de
-        # LijnRegelaar stil: wat die in de aanloop optelt is geen vaste fout,
-        # en het kost daarna meters om het weer kwijt te raken. In de sim:
-        # afwijking na de eerste 5 m gewas van 1,3-2,3 naar 0,4-1,1 cm RMS.
-        # Na de timeout integreert hij hoe dan ook (een vaste fout groter dan
-        # de drempel moet ook weg). lane_capture_xte_m = 0 zet het uit.
-        self.capture_xte_m = float(nav_cfg.get("lane_capture_xte_m", 0.05))
-        self.capture_heading_deg = float(nav_cfg.get("lane_capture_heading_deg", 3.0))
-        self.capture_timeout_s = float(nav_cfg.get("lane_capture_timeout_s", 20.0))
-        self._baan_opgepakt = False
-        self._baan_start = None          # moment van de eerste regelstap op deze baan
+        # Komt hij nog naar de baan toe, of ligt hij er al op? Zie LijnOppakker.
+        self.oppakker = LijnOppakker(config)
         # Van de baan af: heeft hij de lijn eenmaal te pakken (binnen de helft
         # van max_cross_track_m) en raakt hij daarna verder dan
         # max_cross_track_m ervan af, dan klopt er iets niet - een stuurmotor
@@ -146,11 +114,8 @@ class ABNavigator:
         self.max_turn_dev_m = float(nav_cfg.get("max_turn_deviation_m", 2.0))
         self._lijn_bereikt = False
 
-        self.bewaker = GnssBewaker(config)
-        self.regelaar = LijnRegelaar(config, self.wheelbase, self.max_angle)
         self.toegestaan_kmh = 0.0        # wat de GnssBewaker deze stap toestaat
         self.gnss_melding = None         # bv. "RTK float - langzaam", of None
-        self._dt = 0.04                  # werkelijke tijd sinds de vorige regelstap
 
         # Missie-parameters (gezet via start_mission)
         self.work_width_m = 4.0
@@ -182,7 +147,7 @@ class ABNavigator:
         self.turn_idx = 0                # dichtstbijzijnde padpunt tot nu toe
         self.turn_tail_idx = 0           # vanaf hier is het pad de rechte aanloop
         self.turn_target_bearing = 0.0   # koers van de volgende baan
-        self.turn_start_time = 0.0
+        self.turn_tijd_s = 0.0           # rijtijd in deze bocht
 
         # Kaart in de webinterface. Het gereden spoor van deze missie, en een
         # versienummer dat ophoogt zodra het geplande rijpad verandert: dan
@@ -206,10 +171,10 @@ class ABNavigator:
         self.ref_lon = lon_a
 
         # Verschillen A en B genoeg om er een richting uit te halen?
-        ab_dist = self._haversine(lat_a, lon_a, lat_b, lon_b)
+        ab_dist = afstand_m(lat_a, lon_a, lat_b, lon_b)
         self.punt_b = (lat_b, lon_b) if ab_dist > 1.0 else None
         if ab_dist > 1.0:
-            self.base_bearing_deg = self._bearing(lat_a, lon_a, lat_b, lon_b)
+            self.base_bearing_deg = peiling(lat_a, lon_a, lat_b, lon_b)
             self.line_initialized = True
             self.ab_length_m = ab_dist
             self.logger.info(
@@ -255,7 +220,7 @@ class ABNavigator:
         self.current_swath = self.swath_order[0]
         self.first_sign = None
         self.pass_sign = 1.0
-        self._baan_opgepakt, self._baan_start, self._lijn_bereikt = False, None, False
+        self._lijn_bereikt = False
         self.state = "TRACKING"
         self.status_message = "Missie gestart"
         self.voltooid = False
@@ -363,10 +328,10 @@ class ABNavigator:
         pos = self.gps.get_current_position()
         gps_ok = bool(pos) and pos.get("lat", 0.0) != 0.0 and pos.get("fix", 0) >= 2
 
-        ab_dist = self._haversine(lat_a, lon_a, lat_b, lon_b)
+        ab_dist = afstand_m(lat_a, lon_a, lat_b, lon_b)
         if ab_dist > 1.0:
             ref_lat, ref_lon = lat_a, lon_a
-            koers = self._bearing(lat_a, lon_a, lat_b, lon_b)
+            koers = peiling(lat_a, lon_a, lat_b, lon_b)
             punt_b = (lat_b, lon_b)
         elif gps_ok:
             ref_lat, ref_lon, koers = pos["lat"], pos["lon"], pos["heading"]
@@ -454,7 +419,7 @@ class ABNavigator:
         if self.spoor:
             vorig = self.spoor[-1]
             if (vorig[2] == punt[2]
-                    and self._haversine(vorig[0], vorig[1], punt[0], punt[1]) < self.spoor_stap_m):
+                    and afstand_m(vorig[0], vorig[1], punt[0], punt[1]) < self.spoor_stap_m):
                 return
         self.spoor.append(punt)
 
@@ -474,40 +439,22 @@ class ABNavigator:
             self.vehicle.stop()
 
     def _run_loop(self):
-        epoch = -1
-        vorige = time.time()
-
+        self._begin_lus()
         while self.is_active:
-            # Rekenen zodra er een nieuwe meting is (25 Hz). Komt er 0.1 s
-            # niets, dan toch een rondje: de GnssBewaker zet hem dan stil.
-            epoch = self.gps.wacht_op_epoch(epoch, timeout=0.1)
-            nu = time.time()
-            self._dt, vorige = nu - vorige, nu
-
-            # Aandrijving in orde? CAN weg, een VESC-fout of een vastgelopen
-            # wiel beeindigt de missie; opnieuw rijden gaat via een nieuwe start.
-            fout = self.vehicle.drive_fault
-            if fout:
-                self.logger.error(f"AB-missie gestopt, aandrijving: {fout}")
-                self.stop()
-                self.status_message = f"Gestopt - aandrijving: {fout}"
-                break
-            # Geofence: vooruit zou hij een verboden gebied (sloot) in rijden.
-            grens = self.vehicle.blokkade
-            if grens:
-                self.logger.error(f"AB-missie gestopt, {grens}")
-                self.stop()
-                self.status_message = f"Gestopt - {grens}"
+            self._wacht_op_meting()
+            reden = self._stopreden()
+            if reden:
+                self._stop_met_fout(reden)
                 break
 
             curr_pos = self.gps.get_current_position()
 
             # Positie en heading goed genoeg? Zo niet: stilstaan, of langzaam
             # bij RTK float (instelbaar in navigation.gnss).
-            gevraagd = self.turn_speed_kmh if self.state == "TURNING" else self.target_speed_kmh
-            self.toegestaan_kmh, self.gnss_melding = self.bewaker.beoordeel(curr_pos, gevraagd)
+            self.toegestaan_kmh, self.gnss_melding = self.bewaker.beoordeel(
+                curr_pos, self._gevraagde_snelheid(curr_pos))
             if self.toegestaan_kmh <= 0.0:
-                self.vehicle.drive(0.0, 0.0)
+                self.vehicle.stilstaan()
                 self.status_message = self.gnss_melding
                 continue
 
@@ -546,6 +493,23 @@ class ABNavigator:
                 self.status_message += f" | {self.gnss_melding}"
 
         # Stilzetten gebeurt in _navigation_loop(), ook na een fout.
+
+    def _gevraagde_snelheid(self, pos):
+        """
+        De bochtsnelheid in een bocht; op een baan de werksnelheid, op tijd
+        afgeremd: op de kopakker al naar de bochtsnelheid (het bochtpad is
+        daarop gemaakt) en aan het eind van de laatste baan tot stilstand.
+        """
+        if self.state == "TURNING":
+            return self.turn_speed_kmh
+        if not self.line_initialized:
+            return self.target_speed_kmh
+        along, _ = self._along_cross(pos["lat"], pos["lon"])
+        sign = self.pass_sign
+        laatste = self.order_index + 1 >= len(self.swath_order)
+        grens = self._remgrens_kmh(sign * (self._uitrij_along(sign) - along),
+                                   0.0 if laatste else self.turn_speed_kmh)
+        return min(self.target_speed_kmh, max(0.5, grens))
 
     # ------------------------------------------------------------------ #
     #  TRACKING: volg de huidige baanlijn met pure pursuit
@@ -587,17 +551,17 @@ class ABNavigator:
         # lijn in de RIJRICHTING: terug (B->A) is de koers 180 graden om en
         # ligt 'rechts' aan de andere kant.
         lijn_koers = (self.base_bearing_deg + (0.0 if sign > 0 else 180.0)) % 360.0
-        self._oppakken_bijwerken(xte, self._norm180(lijn_koers - curr_pos["heading"]))
+        lijn_id = (self.missie_nr, self.order_index)
+        opgepakt = self.oppakker.bijwerken(xte, norm180(lijn_koers - curr_pos["heading"]), self._dt, lijn_id)
         steering = self.regelaar.stuur(
             curr_pos["heading"], lijn_koers, sign * xte, curr_pos.get("speed_kmh", 0.0),
             curr_pos.get("draaisnelheid_dps", 0.0), self.lookahead_m,
-            lijn_id=(self.missie_nr, self.order_index), dt=self._dt,
+            lijn_id=lijn_id, dt=self._dt,
             # Banen in dezelfde rijrichting beginnen met wat de vorige geleerd heeft.
             leer_id=(self.missie_nr, sign),
             # Tijdens het oppakken van de lijn staat de integrator stil.
-            integreer=self._baan_opgepakt
+            integreer=opgepakt
         )
-        target_bearing = lijn_koers
 
         self.vehicle.drive(self.toegestaan_kmh, steering, timeout_s=self.vehicle.nav_timeout_s)
 
@@ -605,43 +569,17 @@ class ABNavigator:
         self.status_message = (
             f"Baan {self.current_swath} ({self.order_index + 1}/{len(self.swath_order)}) - "
             f"{'gewas' if self.in_werkzone else 'kopakker'}, nog {rest:.0f} m, "
-            f"afwijking {xte:+.2f} m{'' if self._baan_opgepakt else ', lijn oppakken'}"
+            f"afwijking {xte:+.2f} m{'' if opgepakt else ', lijn oppakken'}"
         )
 
-        if self.drive_logger:
-            self.drive_logger.log_regel(
-                wp_idx=self.current_swath, modus=self.state,
-                lat=curr_pos["lat"], lon=curr_pos["lon"],
-                fix=curr_pos.get("fix", 0), hdop=curr_pos.get("hdop", 99.0),
-                heading_echt=curr_pos["heading"], heading_doel=target_bearing,
-                heading_fout=self._norm180(target_bearing - curr_pos["heading"]),
-                stuurhoek=steering, doel_kmh=self.toegestaan_kmh,
-                echt_kmh=curr_pos.get("speed_kmh", 0.0),
-                dist_wp=rest, lookahead=self.lookahead_m, dt=self._dt,
-                motor=self.vehicle.log_snapshot(),
-                xte=xte, regelaar=self.regelaar.soort, gnss=curr_pos
-            )
+        self._log(curr_pos, self.state, self.current_swath, lijn_koers, steering, self.toegestaan_kmh,
+                  rest, self.lookahead_m, xte, self.regelaar.soort)
 
     def _stop_met_fout(self, reden):
         """Missie afbreken met een reden die in de webinterface blijft staan."""
         self.logger.error(f"AB-missie gestopt: {reden}")
         self.stop()
         self.status_message = f"Gestopt - {reden}"
-
-    def _oppakken_bijwerken(self, xte, koersfout):
-        """
-        Houdt bij of de lijn van deze baan is opgepakt: binnen
-        lane_capture_xte_m en lane_capture_heading_deg, of na de timeout.
-        Eenmaal opgepakt blijft dat zo tot de volgende bocht.
-        """
-        if self._baan_opgepakt:
-            return
-        nu = time.time()
-        if self._baan_start is None:
-            self._baan_start = nu
-        op_lijn = abs(xte) <= self.capture_xte_m and abs(koersfout) <= self.capture_heading_deg
-        if self.capture_xte_m <= 0.0 or op_lijn or nu - self._baan_start > self.capture_timeout_s:
-            self._baan_opgepakt = True
 
     # ------------------------------------------------------------------ #
     #  TURNING: volg het vooraf berekende kopakkerpad met pure pursuit
@@ -664,15 +602,16 @@ class ABNavigator:
 
         # 2. Bocht klaar? Op de rechte aanloop EN de koers ligt op de nieuwe
         #    baan. De timeout is het vangnet tegen eindeloos rondjes draaien.
-        rest_hoek = abs(self._norm180(self.turn_target_bearing - heading))
-        timeout = (time.time() - self.turn_start_time) > self.turn_timeout_s
+        rest_hoek = abs(norm180(self.turn_target_bearing - heading))
+        self.turn_tijd_s += self._dt
+        timeout = self.turn_tijd_s > self.turn_timeout_s
         einde_pad = self.turn_idx >= len(self.turn_path) - 2
         if (self.turn_idx >= self.turn_tail_idx and rest_hoek <= self.turn_heading_tol_deg) \
                 or einde_pad or timeout:
             self.order_index += 1
             self.current_swath = self.swath_order[self.order_index]
             self.pass_sign = -self.pass_sign
-            self._baan_opgepakt, self._baan_start, self._lijn_bereikt = False, None, False
+            self._lijn_bereikt = False
             self.state = "TRACKING"
             if timeout:
                 self.logger.warning(
@@ -705,12 +644,13 @@ class ABNavigator:
                     break
                 i -= 1                   # de robot ligt nog voor dit punt: het vorige stuk
             rechts = ((cross - c0) * da - (along - a0) * dc) / math.sqrt(lengte2)
-            target_bearing = self._frame_bearing(da, dc)
+            s = self.turn_s[i] + max(0.0, min(1.0, t)) * math.sqrt(lengte2)
             kmh = curr_pos.get("speed_kmh", 0.0)
-            kromming = self.regelaar.kromming_vooruit(self.turn_kappa, self.turn_s, self.turn_idx, kmh)
+            target_bearing, rechts, kromming = self.regelaar.volg_boog(
+                self._frame_bearing(da, dc), rechts, self.turn_kappa, self.turn_s, i, s, kmh)
             steering = self.regelaar.stuur_pad(heading, target_bearing, rechts, kromming, kmh,
-                                               curr_pos.get("draaisnelheid_dps", 0.0))
-            regelaar = "pad"
+                                               curr_pos.get("draaisnelheid_dps", 0.0), self._dt)
+            regelaar, afwijking = "pad", rechts
         else:
             # 3b. Carrot: het eerste padpunt op minstens 'turn_lookahead' meter.
             doel = self.turn_path[-1]
@@ -721,7 +661,7 @@ class ABNavigator:
 
             target_bearing = self._frame_bearing(doel[0] - along, doel[1] - cross)
             steering = self.regelaar.pure_pursuit(target_bearing, heading, self.turn_lookahead_m)
-            regelaar = "pure_pursuit"
+            regelaar, afwijking = "pure_pursuit", beste_d
         self.vehicle.drive(self.toegestaan_kmh, steering, timeout_s=self.vehicle.nav_timeout_s)
 
         self.status_message = (
@@ -730,18 +670,8 @@ class ABNavigator:
             f"nog {rest_hoek:.0f} graden"
         )
 
-        if self.drive_logger:
-            self.drive_logger.log_regel(
-                wp_idx=self.current_swath, modus=self.state,
-                lat=curr_pos["lat"], lon=curr_pos["lon"],
-                fix=curr_pos.get("fix", 0), hdop=curr_pos.get("hdop", 99.0),
-                heading_echt=heading, heading_doel=target_bearing,
-                heading_fout=rest_hoek, stuurhoek=steering, doel_kmh=self.toegestaan_kmh,
-                echt_kmh=curr_pos.get("speed_kmh", 0.0),
-                dist_wp=beste_d, lookahead=self.turn_lookahead_m, dt=self._dt,
-                motor=self.vehicle.log_snapshot(),
-                xte=beste_d, regelaar=regelaar, gnss=curr_pos
-            )
+        self._log(curr_pos, self.state, self.current_swath, target_bearing, steering, self.toegestaan_kmh,
+                  beste_d, self.turn_lookahead_m, afwijking, regelaar)
 
     def _plan_turn(self, along):
         """Bouw het kopakkerpad naar de volgende baan uit de werkvolgorde."""
@@ -755,7 +685,7 @@ class ABNavigator:
         self.turn_path = pad
         self.turn_tail_idx = staart_idx
         self.turn_idx = 0
-        self.turn_start_time = time.time()
+        self.turn_tijd_s = 0.0
         # Kromming en booglengte per padpunt, voor de padregelaar. In het
         # baanframe is 'cross' naar rechts en 'along' vooruit.
         self.turn_kappa = pad_krommingen([p[1] for p in pad], [p[0] for p in pad],
@@ -1023,14 +953,9 @@ class ABNavigator:
     # ------------------------------------------------------------------ #
     #  Wiskunde-helpers (alles in kompas-graden)
     # ------------------------------------------------------------------ #
-    @staticmethod
-    def _norm180(deg):
-        """Normaliseer een hoekverschil naar -180 .. +180 graden."""
-        return (deg + 180.0) % 360.0 - 180.0
-
     def _eerste_richting(self, heading_deg, lijn_koers_deg):
         """Rijrichting van de eerste baan: +1 = A->B, -1 = B->A (neus meer dan 90 graden van de lijn af)."""
-        return -1.0 if abs(self._norm180(heading_deg - lijn_koers_deg)) > 90.0 else 1.0
+        return -1.0 if abs(norm180(heading_deg - lijn_koers_deg)) > 90.0 else 1.0
 
     def _frame_bearing(self, d_along, d_cross):
         """Kompaskoers naar een punt dat (d_along, d_cross) verderop ligt."""
@@ -1038,12 +963,7 @@ class ABNavigator:
 
     def _along_cross(self, lat, lon):
         """Projecteer (lat,lon) op het baanframe: langs- en rechts-afstand (m)."""
-        north = R_EARTH * math.radians(lat - self.ref_lat)
-        east = R_EARTH * math.radians(lon - self.ref_lon) * math.cos(math.radians(self.ref_lat))
-        b = math.radians(self.base_bearing_deg)
-        along = north * math.cos(b) + east * math.sin(b)
-        right = -north * math.sin(b) + east * math.cos(b)
-        return along, right
+        return lijn_frame(lat, lon, self.ref_lat, self.ref_lon, self.base_bearing_deg)
 
     @staticmethod
     def _frame_naar_latlon(along, cross, ref_lat, ref_lon, koers_deg):
@@ -1054,17 +974,3 @@ class ABNavigator:
         lat = ref_lat + math.degrees(north / R_EARTH)
         lon = ref_lon + math.degrees(east / (R_EARTH * math.cos(math.radians(ref_lat))))
         return [round(lat, 7), round(lon, 7)]
-
-    def _haversine(self, lat1, lon1, lat2, lon2):
-        phi1, phi2 = math.radians(lat1), math.radians(lat2)
-        dphi = math.radians(lat2 - lat1)
-        dlmb = math.radians(lon2 - lon1)
-        a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlmb / 2) ** 2
-        return R_EARTH * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-
-    def _bearing(self, lat1, lon1, lat2, lon2):
-        phi1, phi2 = math.radians(lat1), math.radians(lat2)
-        dlmb = math.radians(lon2 - lon1)
-        y = math.sin(dlmb) * math.cos(phi2)
-        x = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dlmb)
-        return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
